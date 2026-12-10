@@ -10,6 +10,10 @@
 #define WD_WIFI_SSID "my-network"
 #define WD_WIFI_PASS "my-password"
 
+// Optional fallback network, tried when the first one fails.
+// #define WD_WIFI_SSID2 "backup-network"
+// #define WD_WIFI_PASS2 "backup-password"
+
 // Base URL of Home Assistant, no trailing slash. http:// or https://
 #define WD_HA_URL "http://homeassistant.local:8123"
 #define WD_HA_TOKEN "eyJ...long-lived-access-token..."

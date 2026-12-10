@@ -30,17 +30,18 @@ namespace net {
 
 namespace {
 
-enum class Cmd : uint8_t { Toggle, Refresh };
+enum class Cmd : uint8_t { Connect, Disconnect, Toggle, Refresh };
 
-constexpr uint32_t kConnectTimeoutMs = 10000;
+constexpr uint32_t kConnectTimeoutMs = 9000;  // per network
 constexpr uint16_t kHttpTimeoutMs = 6000;
 
 QueueHandle_t gQueue = nullptr;
 portMUX_TYPE gLock = portMUX_INITIALIZER_UNLOCKED;
 HaStatus gStatus;  // guarded by gLock
 volatile bool gBusy = false;
-volatile bool gPendingToggle = false;  // a toggle tapped while a refresh ran
-volatile Cmd gRunning = Cmd::Refresh;
+volatile bool gToggleQueued = false;   // a toggle is queued or running
+volatile bool gConnectQueued = false;  // a connect is queued or running
+bool gCancelled = false;               // worker-owned: Disconnect seen while linking
 
 template <typename F>
 void mutate(F f) {
@@ -62,24 +63,62 @@ void radioOff() {
   WiFi.mode(WIFI_OFF);
 }
 
-bool connectWifi() {
-  setPhase(HaPhase::Connecting, "LINKING WIFI");
-  WiFi.persistent(false);  // do not wear the flash with credentials
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(true);
-  WiFi.begin(WD_WIFI_SSID, WD_WIFI_PASS);
+struct Net {
+  const char* ssid;
+  const char* pass;
+};
+const Net kNets[] = {
+    {WD_WIFI_SSID, WD_WIFI_PASS},
+#ifdef WD_WIFI_SSID2
+    {WD_WIFI_SSID2, WD_WIFI_PASS2},
+#endif
+};
+constexpr int kNetCount = sizeof(kNets) / sizeof(kNets[0]);
+int gLastGoodNet = 0;  // try the network that worked last time first
+
+bool tryNet(int i) {
+  char msg[24];
+  snprintf(msg, sizeof(msg), "LINKING %.15s", kNets[i].ssid);
+  setPhase(HaPhase::Connecting, msg);
+  WiFi.disconnect(false, true);
+  WiFi.begin(kNets[i].ssid, kNets[i].pass);
   const uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
+    Cmd next;
+    if (xQueuePeek(gQueue, &next, 0) == pdTRUE && next == Cmd::Disconnect) {
+      LOGI("HA", "link attempt cancelled");
+      gCancelled = true;
+      return false;
+    }
     if (millis() - t0 > kConnectTimeoutMs) {
-      LOGW("HA", "wifi connect timeout (status %d)", static_cast<int>(WiFi.status()));
+      LOGW("HA", "wifi '%s' timeout (status %d)", kNets[i].ssid, static_cast<int>(WiFi.status()));
       return false;
     }
     vTaskDelay(pdMS_TO_TICKS(100));
   }
   const int rssi = WiFi.RSSI();
-  mutate([&](HaStatus& s) { s.rssi = rssi; });
-  LOGI("HA", "wifi up in %lu ms, %d dBm", static_cast<unsigned long>(millis() - t0), rssi);
+  mutate([&](HaStatus& s) {
+    s.rssi = rssi;
+    strncpy(s.ssid, kNets[i].ssid, sizeof(s.ssid) - 1);
+    s.ssid[sizeof(s.ssid) - 1] = '\0';
+  });
+  LOGI("HA", "wifi '%s' up in %lu ms, %d dBm", kNets[i].ssid, static_cast<unsigned long>(millis() - t0), rssi);
   return true;
+}
+
+bool connectWifi() {
+  WiFi.persistent(false);  // do not wear the flash with credentials
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(true);
+  gCancelled = false;
+  for (int k = 0; k < kNetCount && !gCancelled; ++k) {
+    const int i = (gLastGoodNet + k) % kNetCount;
+    if (tryNet(i)) {
+      gLastGoodNet = i;
+      return true;
+    }
+  }
+  return false;
 }
 
 HaLight parseState(const String& body) {
@@ -156,18 +195,9 @@ constexpr bool tlsRefused() {
 #endif
 }
 
-void runCommand(Cmd cmd) {
-  if (tlsRefused()) {
-    LOGE("HA", "https needs WD_HA_TLS_INSECURE (or a CA); refusing");
-    setPhase(HaPhase::Error, "HTTPS: SEE SECRETS");
-    mutate([](HaStatus& s) { ++s.seq; });
-    return;
-  }
-  if (!connectWifi()) {
-    radioOff();
-    setPhase(HaPhase::Error, "NO WIFI");
-    return;
-  }
+// ---- one HA exchange on an already-up link --------------------------------------
+// Returns false when the HTTP side failed.
+bool doRequest(Cmd cmd, bool background = false) {
   setPhase(HaPhase::Requesting, cmd == Cmd::Toggle ? "SENDING TOGGLE" : "QUERYING STATE");
   int code = 200;
   HaLight light = HaLight::Unknown;
@@ -179,33 +209,30 @@ void runCommand(Cmd cmd) {
                     String("{\"entity_id\":\"") + WD_HA_ENTITY + "\"}", &body);
     if (code >= 200 && code < 300) light = parseState(body);
     // Otherwise give the integration a moment before asking for the state.
-    if (light == HaLight::Unknown) vTaskDelay(pdMS_TO_TICKS(700));
+    if (light == HaLight::Unknown && code >= 200 && code < 300) vTaskDelay(pdMS_TO_TICKS(500));
   }
   if (code >= 200 && code < 300 && light == HaLight::Unknown) {
     String body;
     const int gc = exchange("GET", String("/api/states/") + WD_HA_ENTITY, "", &body);
     if (gc == 200) {
       light = parseState(body);
-    } else if (cmd == Cmd::Refresh) {
+    } else if (cmd != Cmd::Toggle) {
       code = gc;  // for a toggle, the toggle itself already succeeded
     }
   }
-  // Piggy-back on the same connection: the Claude quota sensor (optional).
+  // The Claude quota sensor (optional) rides along on every refresh.
   float qWeek = NAN, q5h = NAN, qWeekReset = NAN, q5hReset = NAN;
-  if (code >= 200 && code < 300) {
+  if (code >= 200 && code < 300 && cmd != Cmd::Toggle) {
     String qbody;
-    const int qc = exchange("GET", String("/api/states/") + WD_HA_QUOTA_SENSOR, "", &qbody);
-    if (qc == 200) {
+    if (exchange("GET", String("/api/states/") + WD_HA_QUOTA_SENSOR, "", &qbody) == 200) {
       qWeek = numberAfter(qbody, "state");
       q5h = numberAfter(qbody, "five_hour_pct");
       qWeekReset = numberAfter(qbody, "seven_day_resets_at");
       q5hReset = numberAfter(qbody, "five_hour_resets_at");
     }
   }
-  radioOff();
-  LOGI("HA", "%s -> http %d, state %d", cmd == Cmd::Toggle ? "toggle" : "refresh", code, static_cast<int>(light));
-
   const bool ok = code >= 200 && code < 300;
+  LOGI("HA", "%s -> http %d, state %d", cmd == Cmd::Toggle ? "toggle" : "refresh", code, static_cast<int>(light));
   char msg[24];
   if (ok) {
     snprintf(msg, sizeof(msg), "%s", light == HaLight::On ? "LIGHTS ON" : light == HaLight::Off ? "LIGHTS OFF" : "ACK");
@@ -218,8 +245,10 @@ void runCommand(Cmd cmd) {
   } else {
     snprintf(msg, sizeof(msg), "HTTP %d", code);
   }
+  const int rssi = WiFi.RSSI();
   mutate([&](HaStatus& s) {
     s.httpCode = code;
+    s.rssi = rssi;
     if (ok) {
       s.light = light;
       s.lastOkMs = millis();
@@ -231,42 +260,123 @@ void runCommand(Cmd cmd) {
       }
     }
     s.phase = ok ? HaPhase::Done : HaPhase::Error;
+    s.background = background;
     strncpy(s.msg, msg, sizeof(s.msg) - 1);
     s.msg[sizeof(s.msg) - 1] = '\0';
     ++s.seq;
   });
+  return ok;
+}
+
+// ---- link management -----------------------------------------------------------
+constexpr uint32_t kLinkIdleMs = 5UL * 60 * 1000;  // drop the link after 5 min unused
+constexpr uint32_t kPollMs = 30000;                // refresh state while linked
+
+bool gLinked = false;        // worker-owned
+uint32_t gLastUseMs = 0;     // last user command
+uint32_t gLastPollMs = 0;
+
+void setLinked(bool on) {
+  gLinked = on;
+  mutate([&](HaStatus& s) {
+    s.linked = on;
+    if (!on) s.rssi = 0;
+  });
+}
+
+void finish(HaPhase p, const char* msg) {
+  setPhase(p, msg);
+  mutate([](HaStatus& s) {
+    s.background = false;
+    ++s.seq;
+  });
+}
+
+void linkUp() {
+  if (gLinked) return;
+  if (tlsRefused()) {
+    LOGE("HA", "https needs WD_HA_TLS_INSECURE (or a CA); refusing");
+    return finish(HaPhase::Error, "HTTPS: SEE SECRETS");
+  }
+  if (!connectWifi()) {
+    radioOff();
+    if (gCancelled) return finish(HaPhase::Idle, "LINK CANCELLED");
+    return finish(HaPhase::Error, "NO WIFI");
+  }
+  setLinked(true);
+  gLastPollMs = millis();
+  doRequest(Cmd::Refresh);
+}
+
+void linkDown(const char* why) {
+  if (!gLinked) return;
+  radioOff();
+  setLinked(false);
+  LOGI("HA", "link down: %s", why);
+  finish(HaPhase::Idle, why);
+}
+
+void runCommand(Cmd cmd) {
+  gLastUseMs = millis();
+  switch (cmd) {
+    case Cmd::Connect: linkUp(); break;
+    case Cmd::Disconnect: linkDown("UNLINKED"); break;
+    case Cmd::Toggle:
+    case Cmd::Refresh:
+      if (!gLinked) return finish(HaPhase::Error, "LINK FIRST");
+      if (WiFi.status() != WL_CONNECTED) {
+        linkDown("LINK LOST");
+        return;
+      }
+      gLastPollMs = millis();
+      doRequest(cmd);
+      break;
+  }
 }
 
 void worker(void*) {
   for (;;) {
     Cmd cmd;
-    if (xQueueReceive(gQueue, &cmd, portMAX_DELAY) != pdTRUE) continue;
-    gRunning = cmd;
-    runCommand(cmd);
-    if (gPendingToggle) {
-      gPendingToggle = false;
-      runCommand(Cmd::Toggle);
+    // Sleep forever while unlinked; wake once a second while linked.
+    const TickType_t wait = gLinked ? pdMS_TO_TICKS(1000) : portMAX_DELAY;
+    if (xQueueReceive(gQueue, &cmd, wait) == pdTRUE) {
+      gBusy = true;
+      runCommand(cmd);
+      if (cmd == Cmd::Toggle) gToggleQueued = false;
+      if (cmd == Cmd::Connect) gConnectQueued = false;
+      gBusy = uxQueueMessagesWaiting(gQueue) > 0;
+      continue;
     }
-    gBusy = false;
+    if (!gLinked) continue;
+    const uint32_t now = millis();
+    if (WiFi.status() != WL_CONNECTED) {
+      linkDown("LINK LOST");
+    } else if (now - gLastUseMs > kLinkIdleMs) {
+      linkDown("IDLE: UNLINKED");
+    } else if (now - gLastPollMs > kPollMs) {
+      gLastPollMs = now;
+      doRequest(Cmd::Refresh, /*background=*/true);
+    }
   }
 }
 
 bool enqueue(Cmd cmd) {
   if (!gQueue || !WD_HA_CONFIGURED) return false;
-  if (gBusy) {
-    // Never drop a toggle the user asked for: run it right after.
-    // (A second tap during a toggle is ignored: it would undo the first.)
-    if (cmd == Cmd::Toggle && gRunning == Cmd::Refresh && !gPendingToggle) {
-      gPendingToggle = true;
-      return true;
-    }
+  // One pending toggle at most: a second tap would just undo the first.
+  if (cmd == Cmd::Toggle) {
+    if (gToggleQueued) return false;
+    gToggleQueued = true;
+  }
+  if (cmd == Cmd::Connect) {
+    if (gConnectQueued) return false;
+    gConnectQueued = true;
+  }
+  if (xQueueSend(gQueue, &cmd, 0) != pdTRUE) {
+    if (cmd == Cmd::Toggle) gToggleQueued = false;
+    if (cmd == Cmd::Connect) gConnectQueued = false;
     return false;
   }
   gBusy = true;
-  if (xQueueSend(gQueue, &cmd, 0) != pdTRUE) {
-    gBusy = false;
-    return false;
-  }
   return true;
 }
 
@@ -278,7 +388,7 @@ bool HomeAssistant::begin() {
     setPhase(HaPhase::Error, "NO CONFIG");
     return false;
   }
-  gQueue = xQueueCreate(1, sizeof(Cmd));
+  gQueue = xQueueCreate(4, sizeof(Cmd));
   // TLS handshakes need a deep stack.
   if (!gQueue || xTaskCreatePinnedToCore(worker, "ha", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
     LOGE("HA", "worker task create failed");
@@ -293,6 +403,8 @@ bool HomeAssistant::begin() {
 bool HomeAssistant::configured() const { return WD_HA_CONFIGURED; }
 const char* HomeAssistant::label() const { return WD_HA_LABEL; }
 const char* HomeAssistant::entity() const { return WD_HA_ENTITY; }
+bool HomeAssistant::requestConnect() { return enqueue(Cmd::Connect); }
+bool HomeAssistant::requestDisconnect() { return enqueue(Cmd::Disconnect); }
 bool HomeAssistant::requestToggle() { return enqueue(Cmd::Toggle); }
 bool HomeAssistant::requestRefresh() { return enqueue(Cmd::Refresh); }
 bool HomeAssistant::busy() const { return gBusy; }

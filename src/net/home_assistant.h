@@ -1,8 +1,9 @@
 // =============================================================================
 //  home_assistant.h - one-shot Home Assistant REST calls over Wi-Fi
 // -----------------------------------------------------------------------------
-//  The radio is the biggest power hog on the watch, so it is never left on:
-//  each request powers Wi-Fi up, talks to HA and switches the radio off again.
+//  The user links / unlinks Wi-Fi explicitly; while linked, toggles are
+//  instant and the state is polled every 30 s. The radio is the biggest power
+//  hog on the watch, so an unused link drops itself after 5 minutes.
 //  Requests run on their own FreeRTOS task; the UI only reads snapshots.
 // =============================================================================
 #pragma once
@@ -16,6 +17,9 @@ enum class HaLight : uint8_t { Unknown, On, Off, Unavailable };
 
 struct HaStatus {
   HaPhase phase = HaPhase::Idle;
+  bool linked = false;        // Wi-Fi up and owned by the HA link
+  bool background = false;    // last result came from the 30 s poll
+  char ssid[20] = "";        // network of the current / last link
   HaLight light = HaLight::Unknown;
   int rssi = 0;               // dBm of the last connection
   int httpCode = 0;           // last HTTP status (or negative HTTPClient error)
@@ -37,9 +41,11 @@ class HomeAssistant {
   const char* label() const;
   const char* entity() const;
 
-  // Queue work; ignored while a request is in flight. Return false if dropped.
-  bool requestToggle();
-  bool requestRefresh();
+  // Queue work for the worker task. Return false if dropped.
+  bool requestConnect();
+  bool requestDisconnect();
+  bool requestToggle();   // needs the link
+  bool requestRefresh();  // needs the link
 
   HaStatus status() const;  // thread-safe snapshot
   bool busy() const;
