@@ -36,6 +36,8 @@ class Axp202 {
   // REG 36H [5:4] / [1:0]
   enum class LongPress : uint8_t { s1 = 0, s1_5 = 1, s2 = 2, s2_5 = 3 };
   enum class PowerOffHold : uint8_t { s4 = 0, s6 = 1, s8 = 2, s10 = 3 };
+  // REG 36H [7:6], AXP202 coding (differs from the AXP192!)
+  enum class PowerOnHold : uint8_t { ms128 = 0, s3 = 1, s1 = 2, s2 = 3 };
 
   // Interrupt sources. Value = 1 << (status register index * 8 + bit).
   struct Irq {
@@ -81,7 +83,7 @@ class Axp202 {
   bool setVbusLimit(VbusLimit limit);
   bool setChargeCurrent(uint16_t mA);       // 300..1800 mA, 100 mA steps
   bool setChargeLed(ChargeLed mode);
-  bool setPekTiming(LongPress longPress, PowerOffHold powerOff);
+  bool setPekTiming(PowerOnHold powerOn, LongPress longPress, PowerOffHold powerOff);
   bool setShutdownVoltage(uint16_t mv);     // 2600..3300 mV, 100 mV steps
   bool enableAdcs(uint8_t en1Mask, uint8_t en2Mask);  // REG 82H / 83H (OR-ed in)
 

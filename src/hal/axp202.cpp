@@ -123,10 +123,13 @@ bool Axp202::setChargeLed(ChargeLed mode) {
   return dev_.update8(REG_OFF_CTL, 0x38, v);
 }
 
-bool Axp202::setPekTiming(LongPress longPress, PowerOffHold powerOff) {
-  // bit3 = power off when the button is held longer than the power-off time
-  const uint8_t v = (static_cast<uint8_t>(longPress) << 4) | 0x08 | static_cast<uint8_t>(powerOff);
-  return dev_.update8(REG_PEK_SET, 0x3B, v);
+bool Axp202::setPekTiming(PowerOnHold powerOn, LongPress longPress, PowerOffHold powerOff) {
+  // bit3 = power off when the button is held longer than the power-off time.
+  // bit2 (PWROK delay) is left alone. The power-on time must be written too:
+  // after a full power-off the chip falls back to its OTP default (3 s).
+  const uint8_t v = (static_cast<uint8_t>(powerOn) << 6) | (static_cast<uint8_t>(longPress) << 4) | 0x08 |
+                    static_cast<uint8_t>(powerOff);
+  return dev_.update8(REG_PEK_SET, 0xFB, v);
 }
 
 bool Axp202::setShutdownVoltage(uint16_t mv) {
