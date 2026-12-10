@@ -7,6 +7,7 @@
 // =============================================================================
 #include <Arduino.h>
 #include <Wire.h>
+#include <stdarg.h>
 
 #include "core/gfx/canvas.h"
 #include "core/gfx/fonts.h"
@@ -35,7 +36,7 @@ void setupPower() {
                       hal::axp_adc1::VbusCurrent,
                   hal::axp_adc2::DieTemp);
   gPmu.setChargeCurrent(300);
-  gPmu.setPekTiming(hal::Axp202::LongPress::s1_5, hal::Axp202::PowerOffHold::s6);
+  gPmu.setPekTiming(hal::Axp202::PowerOnHold::s1, hal::Axp202::LongPress::s1_5, hal::Axp202::PowerOffHold::s6);
   gPmu.setLdo2Millivolts(3300);
   gPmu.setRail(R::LDO2, true);  // backlight
   if (hal::board().rev == hal::BoardRev::V2) {
@@ -150,32 +151,130 @@ void colorCheck() {
 }
 
 // ---- Status face -------------------------------------------------------------
+// ---- TERMINAL face: green phosphor, deliberately overloaded ------------------
+uint32_t gRng = 0x13371337;
+uint32_t rnd() {
+  gRng ^= gRng << 13;
+  gRng ^= gRng >> 17;
+  gRng ^= gRng << 5;
+  return gRng;
+}
+
+constexpr int kLogLines = 7;
+char gLog[kLogLines][32];
+int gLogHead = 0;
+float gCurHist[40];
+int gCurHead = 0;
+
+void logPush(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(gLog[gLogHead], sizeof(gLog[0]), fmt, ap);
+  va_end(ap);
+  gLogHead = (gLogHead + 1) % kLogLines;
+}
+
+void tickTelemetry(uint32_t s, float mv, float ma, bool charging) {
+  gCurHist[gCurHead] = ma;
+  gCurHead = (gCurHead + 1) % 40;
+  static const char* const kNoise[] = {"ICE PROBE.......OK", "DAEMON BYTE: AWAKE", "TRACE ROUTE 7 HOPS",
+                                       "UPLINK  ---  NONE", "SECTOR 0x7F CLEAN", "NEURAL BUS SYNC",
+                                       "ENTROPY POOL 98%", "WATCHDOG FED", "GHOST PROC IDLE",
+                                       "FIREWALL: HOLDING", "SAT SCAN DEFERRED", "CACHE FLUSH OK"};
+  switch (s % 4) {
+    case 0: logPush("> PMU %.2fV %s%.0fMA", mv / 1000.0f, charging ? "+" : "-", ma); break;
+    case 1: logPush("> HEAP %uK CPU %uMHZ", unsigned(ESP.getFreeHeap() / 1024), unsigned(getCpuFrequencyMhz())); break;
+    case 2: logPush("> DIE %.1fC RAIL 0x%02X", gPmu.dieTemperatureC(), gPmu.railMask() & 0xFF); break;
+    default: logPush("> %s", kNoise[rnd() % 12]); break;
+  }
+}
+
 void drawFace() {
-  const uint32_t s = millis() / 1000;
-  gCanvas.clear(col::VOID);
-  // synthwave floor
-  for (int y = 84; y < 120; y += 4 + (y - 84) / 6) gCanvas.hline(0, 119, y, col::PLUM);
-  for (int x = -60; x <= 180; x += 20) gCanvas.line(60, 80, x, 119, col::PLUM);
-  gCanvas.hline(0, 119, 80, col::MAGENTA);
-
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%02lu:%02lu", static_cast<unsigned long>((s / 60) % 100),
-           static_cast<unsigned long>(s % 60));
-  drawTextAligned(gCanvas, kFontSeg, 60, 30, "88:88", col::DEEP, Align::Center);
-  drawTextAligned(gCanvas, kFontSeg, 60, 30, buf, col::CYAN, Align::Center);
-  drawTextAligned(gCanvas, kFontTiny, 60, 22, "UPTIME", col::STEEL, Align::Center);
-
+  const uint32_t ms = millis();
+  const uint32_t s = ms / 1000;
   hal::Axp202::Status st;
   gPmu.readStatus(st);
+  const float mv = gPmu.batteryMillivolts();
+  const float ma = st.charging ? gPmu.chargeCurrentMilliamps() : gPmu.dischargeCurrentMilliamps();
   int pct = gPmu.fuelGaugePercent();
   if (pct < 0) pct = 0;
-  snprintf(buf, sizeof(buf), "%s%d%%", st.charging ? "\x85" : "", pct);
-  drawText(gCanvas, kFontSmall, 4, 3, buf, st.charging ? col::YELLOW : col::GREEN);
-  gCanvas.rect(86, 3, 28, 8, col::SILVER);
-  gCanvas.fillRect(114, 5, 2, 4, col::SILVER);
-  gCanvas.fillRect(88, 5, (24 * pct) / 100, 4, pct > 20 ? col::GREEN : col::RED);
+  static uint32_t lastTick = ~0u;
+  if (s != lastTick) {
+    lastTick = s;
+    tickTelemetry(s, mv, ma, st.charging);
+  }
 
-  drawTextAligned(gCanvas, kFontTiny, 60, 66, "WRISTDECK OS // FIRST LIGHT", col::MAGENTA, Align::Center);
+  const uint8_t HI = col::GREEN, MID = col::MATRIX, LO = col::MOSS, ACC = col::AMBER;
+  char b[40];
+  gCanvas.clear(col::BLACK);
+
+  // header bar (inverse video)
+  gCanvas.fillRect(0, 0, 120, 7, MID);
+  drawText(gCanvas, kFontTiny, 1, 1, "WRISTDECK://TTY0", col::BLACK);
+  snprintf(b, sizeof(b), "%s%d%%", st.charging ? "\x85" : "", pct);
+  drawTextAligned(gCanvas, kFontTiny, 119, 1, b, col::BLACK, Align::Right);
+
+  // left hex dump column, scrolling
+  for (int r = 0; r < 18; ++r) {
+    const uint32_t v = (s * 2654435761u) ^ ((r + s) * 40503u);
+    snprintf(b, sizeof(b), "%02X", unsigned((v >> (r % 24)) & 0xFF));
+    drawText(gCanvas, kFontTiny, 1, 9 + r * 6, b, (r + s) % 5 == 0 ? HI : LO);
+  }
+  gCanvas.vline(10, 8, 119, LO);
+
+  // big clock with ghost segments
+  snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)((s / 60) % 100), (unsigned long)(s % 60));
+  drawText(gCanvas, kFontSeg, 14, 10, "88:88", col::MOSS);
+  drawText(gCanvas, kFontSeg, 14, 10, b, HI);
+  drawText(gCanvas, kFontTiny, 14, 35, "UPTIME", MID);
+  snprintf(b, sizeof(b), ".%03lu", (unsigned long)(ms % 1000));
+  drawText(gCanvas, kFontTiny, 44, 35, b, ACC);
+
+  // right status column
+  const int rx = 86;
+  gCanvas.rect(rx, 9, 33, 34, LO);
+  snprintf(b, sizeof(b), "%.2fV", mv / 1000.0f);
+  drawText(gCanvas, kFontTiny, rx + 2, 11, b, HI);
+  snprintf(b, sizeof(b), "%.0fMA", ma);
+  drawText(gCanvas, kFontTiny, rx + 2, 17, b, st.charging ? ACC : HI);
+  drawText(gCanvas, kFontTiny, rx + 2, 23, st.vbusPresent ? "USB:ON" : "USB:--", MID);
+  drawText(gCanvas, kFontTiny, rx + 2, 29, "RF:OFF", MID);
+  // battery bar, 10 cells
+  for (int i = 0; i < 10; ++i)
+    gCanvas.fillRect(rx + 2 + i * 3, 36, 2, 5, i * 10 < pct ? (pct > 20 ? HI : col::RED) : LO);
+
+  // current sparkline
+  gCanvas.rect(14, 42, 105, 16, LO);
+  drawText(gCanvas, kFontTiny, 16, 44, "I", MID);
+  float peak = 1;
+  for (float v : gCurHist) peak = v > peak ? v : peak;
+  for (int i = 0; i < 40; ++i) {
+    const float v = gCurHist[(gCurHead + i) % 40];
+    const int h = int(v / peak * 12.0f);
+    gCanvas.vline(22 + i * 2, 56 - h, 56, i == 39 ? ACC : MID);
+  }
+  for (int x = 15; x < 118; x += 4) gCanvas.pset(x, 50, LO);
+
+  // scrolling log with blinking cursor
+  for (int i = 0; i < kLogLines; ++i) {
+    const char* line = gLog[(gLogHead + i) % kLogLines];
+    drawText(gCanvas, kFontTiny, 14, 61 + i * 6, line, i == kLogLines - 1 ? HI : MID);
+  }
+  const int cy = 61 + kLogLines * 6;
+  drawText(gCanvas, kFontTiny, 14, cy, "ROOT@DECK:~$", HI);
+  if ((ms / 400) & 1) gCanvas.fillRect(14 + textWidth(kFontTiny, "ROOT@DECK:~$") + 2, cy, 3, 5, HI);
+
+  // footer: fake load meters
+  for (int i = 0; i < 6; ++i) {
+    const int w = 2 + int(rnd() % 14);
+    gCanvas.fillRect(14 + i * 17, 115, w, 3, i % 2 ? MID : LO);
+  }
+  // random glitch line
+  if (rnd() % 7 == 0) {
+    const int gy = 8 + int(rnd() % 110);
+    uint8_t* row = gCanvas.row(gy);
+    memmove(row + 3, row, 117);
+  }
   present();
 }
 
@@ -206,14 +305,15 @@ void setup() {
   if (!gPmu.begin(Wire)) LOGE("PMU", "AXP202 not found");
   hal::detectBoard(gPmu);
   setupPower();
-  LOGI("BOARD", "%s, rails 0x%02X, LDO24 0x%02X, LDO3 0x%02X", hal::board().name, gPmu.railMask(),
-       gPmu.dev().read8(0x28), gPmu.dev().read8(0x29));
+  LOGI("BOARD", "%s, rails 0x%02X, LDO24 0x%02X, LDO3 0x%02X, PEK 0x%02X", hal::board().name, gPmu.railMask(),
+       gPmu.dev().read8(0x28), gPmu.dev().read8(0x29), gPmu.dev().read8(0x36));
 
   char sensorMap[48], touchMap[48];
   hal::i2cScan(Wire, sensorMap, sizeof(sensorMap));
   hal::i2cScan(Wire1, touchMap, sizeof(touchMap));
 
   if (!gDisplay.begin(hal::board())) LOGE("TFT", "display init failed");
+  gDisplay.setScanlines(true);
   gDisplay.backlight().set(150);
   bootScreen(sensorMap, touchMap);
   LOGI("TFT", "frame push %lu us", static_cast<unsigned long>(gDisplay.lastPresentMicros()));
@@ -235,7 +335,7 @@ void loop() {
     }
   }
   static uint32_t last = 0;
-  if (gScreenOn && millis() - last >= 1000) {
+  if (gScreenOn && millis() - last >= 200) {
     last = millis();
     drawFace();
   }
