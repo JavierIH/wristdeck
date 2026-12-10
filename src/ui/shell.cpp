@@ -82,12 +82,16 @@ void header(Canvas& c, const char* title, const Telemetry& t) {
   char b[24];
   snprintf(b, sizeof(b), "WD://%s", title);
   drawText(c, kFontTiny, 2, 1, b, col::WHITE);
+  const int titleEnd = 2 + textWidth(kFontTiny, b);
   snprintf(b, sizeof(b), "%s%d%%", t.charging ? "\x85" : "", t.battPct);
   const uint8_t bc = t.charging ? col::YELLOW : (t.battPct > 20 ? col::LIME : col::RED);
   drawTextAligned(c, kFontTiny, 118, 1, b, bc, Align::Right);
-  if (t.timeValid) {
+  const int battStart = 118 - textWidth(kFontTiny, b);
+  if (t.timeValid) {  // clock in the gap between title and battery, if it fits
     snprintf(b, sizeof(b), "%02d:%02d", t.local.tm_hour, t.local.tm_min);
-    drawTextAligned(c, kFontTiny, 72, 1, b, col::CYAN, Align::Center);
+    const int w = textWidth(kFontTiny, b);
+    const int x = (titleEnd + battStart - w) / 2;
+    if (x > titleEnd + 2 && x + w < battStart - 2) drawText(c, kFontTiny, x, 1, b, col::CYAN);
   }
 }
 
@@ -129,76 +133,225 @@ Ripple gRipples[4];
 float gCurHist[44];
 int gCurHead = 0;
 
+// Shared with BYTE / QUOTA / ALARM below.
+constexpr uint8_t kClay = col::APP + 16, kClayDark = col::APP + 17, kClayLight = col::APP + 18,
+                  kClayPale = col::APP + 19, kInk = col::APP + 20;
+AlarmConfig gAlarm;
+uint8_t logColor(const char* s);
+
+// Segmented ring gauge, clockwise from the top.
+void ring(Canvas& c, int cx, int cy, int r, int pct, uint8_t on, uint32_t ms) {
+  const int segs = 32, lit = pct <= 0 ? 0 : (pct >= 100 ? segs : pct * segs / 100 + 1);
+  for (int k = 0; k < segs; ++k) {
+    const float a = -1.5708f + (k + 0.5f) * 6.2832f / segs;
+    const bool head = k == lit - 1 && lit < segs && ((ms / 300) & 1);
+    const uint8_t cc = k < lit ? (head ? uint8_t(col::WHITE) : on) : uint8_t(col::ASH);
+    for (int rr = r - 2; rr <= r; ++rr) c.pset(cx + static_cast<int>(cosf(a) * rr), cy + static_cast<int>(sinf(a) * rr), cc);
+  }
+}
+
+void gauge(Canvas& c, int cx, int cy, const char* label, int pct, const char* value, uint8_t col_, uint32_t ms) {
+  c.fillCircle(cx, cy, 15, col::BLACK);  // keep the hex dust out of the dial
+  ring(c, cx, cy, 12, pct, col_, ms);
+  c.circle(cx, cy, 14, col::NIGHT);
+  drawTextAligned(c, kFontTiny, cx + 1, cy - 2, value, col::WHITE, Align::Center);
+  drawTextAligned(c, kFontTiny, cx + 1, cy + 16, label, col_, Align::Center);
+}
+
+void chip(Canvas& c, int x, int y, const char* txt, bool on, uint8_t col_) {
+  const int w = textWidth(kFontTiny, txt) + 4;
+  if (on) {
+    c.fillRect(x, y, w, 7, col_);
+    drawText(c, kFontTiny, x + 2, y + 1, txt, col::BLACK);
+  } else {
+    c.rect(x, y, w, 7, col::GRAPHITE);
+    drawText(c, kFontTiny, x + 2, y + 1, txt, col::GRAPHITE);
+  }
+}
+
+// ---- night city skyline ----------------------------------------------------------
+constexpr int kCityTop = 82, kCityBase = 108;
+struct Tower {
+  int x, w, h;
+};
+Tower gTowers[16];
+int gTowerCount = 0;
+
+void buildCity() {
+  int x = -2;
+  for (gTowerCount = 0; x < 122 && gTowerCount < 16; ++gTowerCount) {
+    const uint32_t h = hash(gTowerCount * 7349 + 11);
+    const int w = 6 + static_cast<int>(h % 9);
+    gTowers[gTowerCount] = {x, w, 6 + static_cast<int>((h >> 8) % 17)};
+    x += w + static_cast<int>((h >> 16) % 2);
+  }
+}
+
+int roofAt(int x) {
+  for (int i = 0; i < gTowerCount; ++i)
+    if (x >= gTowers[i].x && x < gTowers[i].x + gTowers[i].w) return kCityBase - gTowers[i].h;
+  return kCityBase;
+}
+
+void miniByte(Canvas& c, int x, int y, uint32_t ms, bool faceRight) {
+  // 7x5 body, 1 px legs: BYTE commuting across the rooftops
+  c.fillRect(x, y, 7, 4, kClay);
+  c.hline(x + 1, x + 5, y - 1, kClay);
+  c.pset(x + (faceRight ? 3 : 1), y + 1, kInk);
+  c.pset(x + (faceRight ? 5 : 3), y + 1, kInk);
+  const int st = (ms / 120) & 1;
+  for (int i = 0; i < 4; ++i) c.pset(x + 1 + i + (i > 1), y + 4 + ((i & 1) == st ? 0 : -1) + 1, kClayDark);
+}
+
+void drawCity(Canvas& c, const Telemetry& t) {
+  const uint32_t ms = t.ms;
+  if (!gTowerCount) buildCity();
+  // sky: dithered synthwave haze
+  for (int i = 0; i < 6; ++i) c.ditherRect(0, kCityTop + i * 4, 120, 4, uint8_t(col::RAMP_MAGENTA + 1 + i / 2), 2 + i * 2);
+  // striped sun sinking behind the towers
+  const int sx = 84, sy = 100, sr = 15;
+  for (int y = -sr; y <= 0; ++y) {
+    const int band = (y + sr + static_cast<int>(ms / 200)) % 6;
+    if (y > -6 && band < 2) continue;  // retro stripes in the lower half
+    const int half = static_cast<int>(sqrtf(static_cast<float>(sr * sr - y * y)));
+    c.hline(sx - half, sx + half, sy + y, y < -9 ? uint8_t(col::YELLOW) : y < -4 ? uint8_t(col::AMBER) : uint8_t(col::HOTPINK));
+  }
+  // towers + windows
+  for (int i = 0; i < gTowerCount; ++i) {
+    const Tower& tw = gTowers[i];
+    const int top = kCityBase - tw.h;
+    c.fillRect(tw.x, top, tw.w, tw.h, col::VOID);
+    c.hline(tw.x, tw.x + tw.w - 1, top, i & 1 ? uint8_t(col::PLUM) : uint8_t(col::INDIGO));
+    for (int wy = top + 2; wy < kCityBase - 1; wy += 3) {
+      for (int wx = tw.x + 1; wx < tw.x + tw.w - 1; wx += 2) {
+        const uint32_t h = hash(wx * 131 + wy * 977 + static_cast<uint32_t>(ms / 2600) * (1 + (wx & 3)));
+        if (h % 5 == 0) c.pset(wx, wy, (h >> 5) % 3 == 0 ? uint8_t(col::CYAN) : uint8_t(col::AMBER));
+      }
+    }
+    if (i == 3 && tw.h > 10) {  // flickering neon sign
+      const bool lit = (hash(static_cast<uint32_t>(ms / 90)) % 9) != 0;
+      c.vline(tw.x + tw.w - 2, top + 2, top + 8, lit ? uint8_t(col::MAGENTA) : uint8_t(col::PLUM));
+    }
+    if (i == 6) c.pset(tw.x + tw.w / 2, top - 1 - ((ms / 500) & 1), col::RED);  // antenna beacon
+  }
+  c.hline(0, 119, kCityBase, col::MAGENTA);
+  c.hline(0, 119, kCityBase + 1, col::PLUM);
+  // rain
+  for (int i = 0; i < 26; ++i) {
+    const uint32_t h = hash(i * 4271 + 3);
+    const int x = static_cast<int>((h % 140 + ms / 35) % 140) - 10;
+    const int y = static_cast<int>(((h >> 8) % 60 + ms / 14) % 60) + kCityTop - 30;
+    if (y < kCityTop - 26) continue;
+    c.pset(x, y, col::NAVY);
+    c.pset(x - 1, y + 1, (h & 1) ? uint8_t(col::TEAL) : uint8_t(col::NAVY));
+  }
+  // BYTE walks the rooftops, back and forth
+  const int span = 132, p = static_cast<int>((ms / 70) % (2 * span));
+  const bool right = p < span;
+  const int bx = (right ? p : 2 * span - p) - 8;
+  int roof = kCityBase;
+  for (int k = 0; k < 7; ++k) roof = roofAt(bx + k) < roof ? roofAt(bx + k) : roof;
+  miniByte(c, bx, roof - 6, ms, right);
+}
+
 void ttyDraw(Canvas& c, const Telemetry& t) {
   const uint32_t ms = t.ms, s = ms / 1000;
   c.clear(col::BLACK);
-  // faint background grid of hex noise
-  for (int r = 0; r < 19; ++r) {
-    const uint32_t v = hash(r * 977 + s * 13);
-    char b[4];
-    snprintf(b, sizeof(b), "%02X", static_cast<unsigned>(v & 0xFF));
-    drawText(c, kFontTiny, 1, 9 + r * 6, b, (r + s) % 6 == 0 ? col::CYAN : ((r & 1) ? col::DEEP : col::INDIGO));
+  // background: drifting hex dust
+  for (int i = 0; i < 14; ++i) {
+    const uint32_t h = hash(i * 977 + static_cast<uint32_t>(s / 3) * 13);
+    char hx[4];
+    snprintf(hx, sizeof(hx), "%02X", static_cast<unsigned>(h & 0xFF));
+    drawText(c, kFontTiny, static_cast<int>(h % 112), 9 + static_cast<int>((h >> 8) % 70), hx, col::NIGHT);
   }
-  for (int y = 9; y < 116; y += 2) c.pset(10, y, neon(y / 4 + static_cast<int>(ms / 80)));
   header(c, "TTY0", t);
 
-  // clock: ghost segments + chromatic neon
+  // ---- clock: chromatic layers + a scan bar sweeping through it ----
   char b[40];
   if (t.timeValid) {
     snprintf(b, sizeof(b), "%02d:%02d", t.local.tm_hour, t.local.tm_min);
   } else {
     snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)((s / 60) % 100), (unsigned long)(s % 60));
   }
-  drawText(c, kFontSeg, 14, 11, "88:88", col::NIGHT);
-  drawText(c, kFontSeg, 13, 11, b, col::MAGENTA);
-  drawText(c, kFontSeg, 15, 11, b, col::BLUE);
-  drawText(c, kFontSeg, 14, 11, b, col::CYAN);
+  const int clkX = 3, clkY = 10;
+  drawText(c, kFontSeg, clkX + 1, clkY, "88:88", col::NIGHT);
+  drawText(c, kFontSeg, clkX - 1, clkY, b, col::MAGENTA);
+  drawText(c, kFontSeg, clkX + 2, clkY + 1, b, col::BLUE);
+  drawText(c, kFontSeg, clkX, clkY, b, col::CYAN);
+  const int scanY = clkY + static_cast<int>((ms / 45) % 34) - 4;
+  for (int x = clkX; x < clkX + 72; ++x) {
+    for (int dy = 0; dy < 2; ++dy) {
+      const int y = scanY + dy;
+      if (y >= clkY && y < clkY + 23 && c.pget(x, y) == col::CYAN) c.pset(x, y, col::WHITE);
+    }
+  }
+  if ((hash(static_cast<uint32_t>(ms / 120)) % 23) == 0) {  // rare glitch slice
+    const int gy = clkY + static_cast<int>(rnd() % 22);
+    uint8_t* row = c.row(gy);
+    memmove(row + 3, row, 117);
+  }
+  // seconds + date column
+  const int rx = 78;
   if (t.timeValid) {
+    snprintf(b, sizeof(b), "%02d", t.local.tm_sec);
+    drawText(c, kFontSegSmall, rx, clkY, b, col::HOTPINK);
     static const char* const kDays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
     static const char* const kMon[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                                        "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
-    snprintf(b, sizeof(b), "%s %02d %s", kDays[t.local.tm_wday], t.local.tm_mday, kMon[t.local.tm_mon]);
-    drawText(c, kFontTiny, 14, 36, b, col::AMBER);
-    snprintf(b, sizeof(b), ":%02d", t.local.tm_sec);
-    drawText(c, kFontTiny, 62, 36, b, col::HOTPINK);
+    drawText(c, kFontTiny, rx + 18, clkY + 1, kDays[t.local.tm_wday], col::AMBER);
+    snprintf(b, sizeof(b), "%02d", t.local.tm_mday);
+    drawText(c, kFontTiny, rx + 18, clkY + 8, b, col::YELLOW);
+    drawText(c, kFontTiny, rx, clkY + 16, kMon[t.local.tm_mon], col::AMBER);
+    snprintf(b, sizeof(b), "%04d", t.local.tm_year + 1900);
+    drawText(c, kFontTiny, rx + 15, clkY + 16, b, col::STEEL);
   } else {
-    drawText(c, kFontTiny, 14, 36, t.gpsOn ? "SYNC: SKY SEARCH" : "SYNC: NONE", (ms / 500) & 1 ? col::RED : col::BLOOD);
+    drawText(c, kFontTiny, rx, clkY + 2, "NO", (ms / 500) & 1 ? col::RED : col::BLOOD);
+    drawText(c, kFontTiny, rx, clkY + 9, "SYNC", (ms / 500) & 1 ? col::RED : col::BLOOD);
+    drawText(c, kFontTiny, rx, clkY + 16, t.gpsOn ? "SKY..." : "GPS OFF", col::STEEL);
+  }
+  // seconds progress rail under the clock
+  const int sec = t.timeValid ? t.local.tm_sec : static_cast<int>(s % 60);
+  for (int x = 0; x < 116; ++x) c.pset(2 + x, 35, x * 60 / 116 <= sec ? neon(x / 4 - static_cast<int>(ms / 60)) : uint8_t(col::NIGHT));
+
+  // ---- three vitals rings ----
+  const int gy = 52;
+  snprintf(b, sizeof(b), "%d", t.battPct);
+  gauge(c, 19, gy, t.charging ? "CHG" : "BAT", t.battPct, b,
+        t.charging ? uint8_t(col::YELLOW) : t.battPct > 20 ? uint8_t(col::LIME) : uint8_t(col::RED), ms);
+  const int stepPct = t.stepGoal ? static_cast<int>(t.stepsToday * 100 / t.stepGoal) : 0;
+  if (t.stepsToday >= 10000) snprintf(b, sizeof(b), "%luK", (unsigned long)(t.stepsToday / 1000));
+  else if (t.stepsToday >= 1000) snprintf(b, sizeof(b), "%lu.%luK", (unsigned long)(t.stepsToday / 1000), (unsigned long)(t.stepsToday % 1000 / 100));
+  else snprintf(b, sizeof(b), "%lu", (unsigned long)t.stepsToday);
+  gauge(c, 60, gy, "STEP", stepPct, b, col::ORANGE, ms);
+  if (t.quotaWeek >= 0) {
+    const int left = 100 - static_cast<int>(t.quotaWeek + 0.5f);
+    snprintf(b, sizeof(b), "%d", left);
+    gauge(c, 101, gy, "CLAUDE", left, b, kClay, ms);
+  } else {
+    gauge(c, 101, gy, "CLAUDE", 0, "--", kClayDark, ms);
   }
 
-  // status box
-  const int rx = 86;
-  neonFrame(c, rx, 10, 33, 33, static_cast<int>(ms / 70));
-  snprintf(b, sizeof(b), "%.2fV", t.battMv / 1000.0f);
-  drawText(c, kFontTiny, rx + 2, 12, b, col::LIME);
-  snprintf(b, sizeof(b), "%c%.0fMA", t.charging ? '+' : '-', t.battMa);
-  drawText(c, kFontTiny, rx + 2, 18, b, t.charging ? col::YELLOW : col::ICE);
-  drawText(c, kFontTiny, rx + 2, 24, t.usb ? "USB \x85" : "USB -", t.usb ? col::YELLOW : col::STEEL);
-  const char* gps = !t.gpsPresent ? "GPS X" : (t.gpsLock ? "GPS \x89" : (t.gpsOn ? "GPS ?" : "GPS -"));
-  drawText(c, kFontTiny, rx + 2, 30, gps, t.gpsOn ? ((ms / 400) & 1 ? col::AMBER : col::ORANGE) : col::STEEL);
-  bar(c, rx + 2, 37, 10, t.battPct, t.battPct > 20 ? col::GREEN : col::RED, col::ASH);
+  // ---- status chips ----
+  int cx = 2;
+  const int cy = 73;
+  chip(c, cx, cy, t.gpsLock ? "GPS" : t.gpsOn ? "GPS?" : "GPS", t.gpsOn, t.gpsLock ? uint8_t(col::GREEN) : uint8_t(col::AMBER));
+  cx += textWidth(kFontTiny, t.gpsOn && !t.gpsLock ? "GPS?" : "GPS") + 6;
+  chip(c, cx, cy, "NET", t.haLinked, col::CYAN);
+  cx += textWidth(kFontTiny, "NET") + 6;
+  if (gAlarm.enabled) snprintf(b, sizeof(b), "ALM %02d:%02d", gAlarm.hour, gAlarm.minute);
+  else snprintf(b, sizeof(b), "ALM");
+  chip(c, cx, cy, b, gAlarm.enabled, col::MAGENTA);
+  cx += textWidth(kFontTiny, b) + 6;
+  chip(c, cx, cy, "USB", t.usb, col::YELLOW);
 
-  // current sparkline
-  for (int x = 14; x < 119; ++x) c.pset(x, 44, (x & 1) ? col::PLUM : col::BLACK);
-  float peak = 1;
-  for (float v : gCurHist) peak = v > peak ? v : peak;
-  for (int i = 0; i < 44; ++i) {
-    const float v = gCurHist[(gCurHead + i) % 44];
-    const int h = static_cast<int>(v / peak * 10.0f);
-    c.vline(16 + i * 2, 57 - h, 57, i == 43 ? uint8_t(col::WHITE) : neon(i / 3 + static_cast<int>(ms / 90)));
-  }
-  drawText(c, kFontTiny, 14, 47, "I", col::HOTPINK);
-  c.hline(14, 118, 58, col::PLUM);
+  drawCity(c, t);
 
-  // log
-  for (int i = 0; i < kLogLines; ++i) {
-    const char* line = gLog[(gLogHead + i) % kLogLines];
-    const uint8_t lc = logColor(line);
-    drawText(c, kFontTiny, 14, 61 + i * 6, line, i == kLogLines - 1 ? lc : darkerTable()[lc]);
-  }
-  const int cy = 61 + kLogLines * 6;
-  drawText(c, kFontTiny, 14, cy, "ROOT@DECK", col::MAGENTA);
-  drawText(c, kFontTiny, 51, cy, ":~$", col::CYAN);
-  if ((ms / 400) & 1) c.fillRect(65, cy, 3, 5, col::WHITE);
+  // ---- log ticker ----
+  const char* line = gLog[(gLogHead + kLogLines - 1) % kLogLines];
+  const int w = textWidth(kFontTiny, line);
+  const int tx = 120 - static_cast<int>((ms / 30) % (w + 130));
+  c.fillRect(0, 110, 120, 6, col::BLACK);
+  drawText(c, kFontTiny, tx, 111, line, logColor(line));
 
   // ripples from taps
   for (auto& r : gRipples) {
@@ -284,8 +437,6 @@ const char* mood(const Telemetry& t, const char* const** lines, int* n) {
 
 // BYTE is a little terracotta pixel critter (a homage to the Claude Code
 // mascot): boxy body, stubby arms, four tiny legs. Palette slots set in draw().
-constexpr uint8_t kClay = col::APP + 16, kClayDark = col::APP + 17, kClayLight = col::APP + 18,
-                  kClayPale = col::APP + 19, kInk = col::APP + 20;
 
 void drawCritter(Canvas& c, int cx, int cy, uint32_t ms, const char* moodName) {
   const bool nervous = !strcmp(moodName, "NERVOUS");
@@ -630,7 +781,6 @@ void oracleTap(const Telemetry& t) {
 // =============================================================================
 //  4 - ALARM
 // =============================================================================
-AlarmConfig gAlarm;
 bool gRinging = false;
 uint32_t gRingStart = 0, gLastBuzz = 0;
 int gFiredYday = -1;             // day-of-year the alarm already fired
@@ -669,7 +819,10 @@ void alarmDraw(Canvas& c, const Telemetry& t) {
     int mins = (gAlarm.hour * 60 + gAlarm.minute) - (t.local.tm_hour * 60 + t.local.tm_min);
     if (mins <= 0) mins += 24 * 60;
     snprintf(b, sizeof(b), "IN %dH %02dM", mins / 60, mins % 60);
-    drawTextAligned(c, kFontTiny, 60, 106, b, col::AMBER, Align::Center);
+    const int w = textWidth(kFontTiny, b);
+    c.fillRect(60 - w / 2 - 3, 104, w + 6, 9, col::BLACK);
+    c.rect(60 - w / 2 - 3, 104, w + 6, 9, col::AMBER);
+    drawTextAligned(c, kFontTiny, 60, 106, b, col::YELLOW, Align::Center);
   } else if (!t.timeValid) {
     drawTextAligned(c, kFontTiny, 60, 106, "CLOCK NOT SYNCED", (ms / 500) & 1 ? col::RED : col::BLOOD, Align::Center);
   }
