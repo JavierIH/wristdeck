@@ -717,7 +717,9 @@ void ringDraw(Canvas& c, const Telemetry& t) {
 // =============================================================================
 //  5 - HOME: Home Assistant light switch
 // =============================================================================
-constexpr int kBtnX = 60, kBtnY = 58, kBtnR = 26;
+constexpr int kBtnX = 60, kBtnY = 54, kBtnR = 24;
+constexpr int kPillX = 36, kPillY = 103, kPillW = 48, kPillH = 11;
+uint32_t gHaHintUntil = 0;
 uint32_t gHaSeenSeq = 0;
 uint32_t gHaResultMs = 0;
 uint32_t gHaLastRefreshMs = 0;
@@ -787,25 +789,40 @@ void homeDraw(Canvas& c, const Telemetry& t) {
   bulb(c, kBtnX, kBtnY - 2, on, ms);
 
   // labels
-  drawTextChroma(c, kFontSmall, 60 - textWidth(kFontSmall, t.haLabel) / 2, 90, t.haLabel, on ? col::YELLOW : col::CYAN);
+  drawTextChroma(c, kFontSmall, 60 - textWidth(kFontSmall, t.haLabel) / 2, 87, t.haLabel, on ? col::YELLOW : col::CYAN);
   const char* stateTxt = t.haLight == 1 ? "LIGHTS: ON" : t.haLight == 2 ? "LIGHTS: OFF"
                        : t.haLight == 3 ? "LIGHTS: UNAVAILABLE" : "LIGHTS: ???";
-  const char* line = busy ? t.haMsg : (err ? t.haMsg : stateTxt);
+  const bool hint = gHaHintUntil && ms < gHaHintUntil;
+  const char* line = hint ? "TAP LINK FIRST" : (busy || err || !t.haLinked) ? t.haMsg : stateTxt;
+  if (!line[0]) line = "OFFLINE";
   const uint8_t lc = busy ? uint8_t(col::AMBER) : err ? ((ms / 300) & 1 ? uint8_t(col::RED) : uint8_t(col::BLOOD))
                    : on ? uint8_t(col::YELLOW) : uint8_t(col::STEEL);
-  drawTextAligned(c, kFontTiny, 60, 101, line, lc, Align::Center);
+  drawTextAligned(c, kFontTiny, 60, 96, line, hint ? uint8_t(col::MAGENTA) : lc, Align::Center);
 
-  // footer: rssi bars + age of the last answer
+  // LINK pill: the user owns the Wi-Fi link
+  const bool linking = busy && !t.haLinked && t.haPhase == 1;
+  const uint8_t pc = t.haLinked ? uint8_t(col::LIME) : linking ? uint8_t(col::AMBER) : uint8_t(col::CYAN);
+  if (t.haLinked) {
+    c.fillRect(kPillX, kPillY, kPillW, kPillH, pc);
+  } else {
+    c.rect(kPillX, kPillY, kPillW, kPillH, pc);
+    if (linking) c.fillRect(kPillX + 1, kPillY + 1, static_cast<int>((ms / 40) % (kPillW - 2)), kPillH - 2, col::PLUM);
+  }
+  drawTextAligned(c, kFontTiny, 60, kPillY + 3, t.haLinked ? "UNLINK" : linking ? "CANCEL" : "LINK",
+                  t.haLinked ? uint8_t(col::BLACK) : pc, Align::Center);
+
+  // footer: rssi bars + network + age of the last answer
   char b[24];
-  const int bars = t.haRssi == 0 ? 0 : t.haRssi > -55 ? 4 : t.haRssi > -67 ? 3 : t.haRssi > -78 ? 2 : 1;
+  const int bars = !t.haLinked ? 0 : t.haRssi > -55 ? 4 : t.haRssi > -67 ? 3 : t.haRssi > -78 ? 2 : 1;
   for (int i = 0; i < 4; ++i) c.fillRect(3 + i * 3, 113 - i * 2, 2, 2 + i * 2, i < bars ? uint8_t(col::CYAN) : uint8_t(col::ASH));
-  if (t.haLastOkMs) {
+  if (t.haLinked && t.haLastOkMs) {
     const unsigned long age = (ms - t.haLastOkMs) / 1000;
-    if (age < 60) snprintf(b, sizeof(b), "%lus AGO", age);
-    else snprintf(b, sizeof(b), "%luM AGO", age / 60);
+    if (age < 60) snprintf(b, sizeof(b), "%lus", age);
+    else snprintf(b, sizeof(b), "%luM", age / 60);
     drawTextAligned(c, kFontTiny, 117, 110, b, col::GRAPHITE, Align::Right);
   }
-  drawTextAligned(c, kFontTiny, 60, 10, "TAP BULB = TOGGLE", col::GRAPHITE, Align::Center);
+  snprintf(b, sizeof(b), "%.20s", t.haLinked ? t.haSsid : "TAP BULB = TOGGLE");
+  drawTextAligned(c, kFontTiny, 60, 10, b, t.haLinked ? uint8_t(col::TEAL) : uint8_t(col::GRAPHITE), Align::Center);
   pageDots(c);
 }
 
@@ -814,39 +831,65 @@ void homeTap(int x, int y, const Telemetry& t) {
     haptic({hal_fx::kTriple});
     return;
   }
-  const int dx = x - kBtnX, dy = y - kBtnY;
-  const bool onButton = dx * dx + dy * dy <= (kBtnR + 6) * (kBtnR + 6);
   bool queued = false;
-  if (onButton && gSvc.haToggle) {
-    queued = gSvc.haToggle();
+  if (y >= kPillY - 4 && x >= kPillX - 6 && x <= kPillX + kPillW + 6) {  // LINK pill
+    const bool linking = t.haBusy && !t.haLinked;
+    if (linking && gSvc.haLink) {  // acts as cancel while linking
+      queued = gSvc.haLink(false);
+      if (queued) termLog("> HA LINK CANCEL");
+    } else if (t.haLinked && gSvc.haLink) {
+      queued = gSvc.haLink(false);
+      if (queued) termLog("> HA UNLINK");
+    } else if (gSvc.haLink) {
+      queued = gSvc.haLink(true);
+      if (queued) termLog("> HA LINK REQUEST");
+    }
+  } else {
+    const int dx = x - kBtnX, dy = y - kBtnY;
+    if (dx * dx + dy * dy > (kBtnR + 6) * (kBtnR + 6)) return;
+    if (!t.haLinked) {
+      gHaHintUntil = t.ms + 1500;
+      haptic({hal_fx::kTriple});
+      return;
+    }
+    queued = gSvc.haToggle && gSvc.haToggle();
     if (queued) termLog("> HA TOGGLE %s", t.haEntity);
-  } else if (gSvc.haRefresh) {
-    queued = gSvc.haRefresh();
-    if (queued) gHaLastRefreshMs = t.ms;
   }
   if (queued) {
     haptic({hal_fx::kStrong});
     ledFlash();
   } else {
-    haptic({hal_fx::kSoft});  // busy: already talking to HA
+    haptic({hal_fx::kSoft});
   }
 }
 
-// Called when the HOME screen becomes visible: refresh the state if stale.
+// Called when the HOME screen becomes visible: refresh the state if linked.
 void homeEnter(const Telemetry& t) {
-  if (!t.haConfigured || !gSvc.haRefresh) return;
-  if (gHaLastRefreshMs && t.ms - gHaLastRefreshMs < 60000) return;
+  if (!t.haConfigured || !t.haLinked || !gSvc.haRefresh) return;
+  if (gHaLastRefreshMs && t.ms - gHaLastRefreshMs < 10000) return;
   if (gSvc.haRefresh()) gHaLastRefreshMs = t.ms;
 }
 
 // Feedback when a request completes (any screen).
+uint8_t gHaLastLight = 0;
+
 void homeTick(const Telemetry& t) {
   if (t.haSeq == gHaSeenSeq) return;
+  if (t.haBackground) {  // quiet 30 s poll: only speak up when something changed
+    gHaSeenSeq = t.haSeq;
+    if (t.haPhase == 3 && t.haLight != gHaLastLight && gHaLastLight != 0) termLog("> HA REMOTE: %s", t.haMsg);
+    if (t.haPhase == 3) gHaLastLight = t.haLight;
+    return;
+  }
+  if (t.haPhase == 3) gHaLastLight = t.haLight;
   const bool fresh = t.haLastOkMs == 0 || t.ms - t.haLastOkMs < 3000 || t.haPhase == 4;
   gHaSeenSeq = t.haSeq;
   gHaResultMs = t.ms;
   gHaResultOk = t.haPhase == 3;
-  if (gHaResultOk) {
+  if (t.haPhase == 0) {  // link dropped (user, idle timer or lost)
+    termLog("> HA %s", t.haMsg);
+    if (gScreen == 5) haptic({hal_fx::kSoft});
+  } else if (gHaResultOk) {
     termLog("> HA ACK: %s", t.haMsg);
     if (gScreen == 5 && fresh) haptic({hal_fx::kDouble});
   } else {
@@ -932,22 +975,25 @@ void quotaDraw(Canvas& c, const Telemetry& t) {
     snprintf(b, sizeof(b), "5H %s", b2);
     drawTextAligned(c, kFontTiny, 60, 98, b, col::STEEL, Align::Center);
   }
-  const char* foot = t.haBusy ? "SYNCING VIA HOME.LINK" : t.quotaWeek < 0 ? "RUN CLAUDE CODE + BRIDGE" : "TAP = REFRESH";
+  const char* foot = t.haBusy ? "SYNCING VIA HOME.LINK" : !t.haLinked ? "TAP = LINK + SYNC"
+                   : t.quotaWeek < 0 ? "RUN CLAUDE CODE + BRIDGE" : "TAP = REFRESH";
   drawTextAligned(c, kFontTiny, 60, 108, foot, t.haBusy ? uint8_t(col::AMBER) : uint8_t(col::GRAPHITE), Align::Center);
   pageDots(c);
 }
 
 void quotaRefresh(const Telemetry& t, bool force) {
-  if (!t.haConfigured || !gSvc.haRefresh) return;
-  if (!force && gQuotaLastRefreshMs && t.ms - gQuotaLastRefreshMs < 60000) return;
-  if (gSvc.haRefresh()) {
-    gQuotaLastRefreshMs = t.ms;
-    if (force) {
-      haptic({hal_fx::kSharp});
-      ledFlash();
-    }
-  } else if (force) {
-    haptic({hal_fx::kSoft});
+  if (!t.haConfigured) return;
+  bool queued = false;
+  if (!t.haLinked) {
+    // Entering the screen never powers the radio; a tap links (which syncs).
+    if (force && !t.haBusy && gSvc.haLink) queued = gSvc.haLink(true);
+  } else if (force || !gQuotaLastRefreshMs || t.ms - gQuotaLastRefreshMs > 60000) {
+    queued = gSvc.haRefresh && gSvc.haRefresh();
+  }
+  if (queued) gQuotaLastRefreshMs = t.ms;
+  if (force) {
+    haptic({queued ? hal_fx::kSharp : hal_fx::kSoft});
+    if (queued) ledFlash();
   }
 }
 

@@ -49,6 +49,9 @@ struct Telemetry {
   // Home Assistant link (see net/home_assistant.h)
   bool haConfigured = false;
   bool haBusy = false;
+  bool haLinked = false;
+  bool haBackground = false;  // last HA result came from a background poll
+  const char* haSsid = "";
   uint8_t haPhase = 0;   // 0 idle, 1 wifi, 2 http, 3 done, 4 error
   uint8_t haLight = 0;   // 0 unknown, 1 on, 2 off, 3 unavailable
   int haRssi = 0;
@@ -79,6 +82,7 @@ struct Services {
   void (*setCrt)(bool on) = nullptr;
   void (*saveAlarm)(const AlarmConfig& a) = nullptr;
   // Home Assistant: fire-and-forget, results arrive through Telemetry.
+  bool (*haLink)(bool on) = nullptr;
   bool (*haToggle)() = nullptr;
   bool (*haRefresh)() = nullptr;
 };
