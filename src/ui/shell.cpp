@@ -64,6 +64,7 @@ void ledFlash() {
 constexpr int kLogLines = 7;
 char gLog[kLogLines][34];
 int gLogHead = 0;
+uint32_t gLogCount = 0;  // lines ever logged (the ticker walks them in order)
 
 // Each log line gets a colour from its first character class.
 uint8_t logColor(const char* s) {
@@ -347,9 +348,25 @@ void ttyDraw(Canvas& c, const Telemetry& t) {
   drawCity(c, t);
 
   // ---- log ticker ----
-  const char* line = gLog[(gLogHead + kLogLines - 1) % kLogLines];
-  const int w = textWidth(kFontTiny, line);
-  const int tx = 120 - static_cast<int>((ms / 30) % (w + 130));
+  // Each line scrolls all the way through before the next one starts, so a
+  // new message never cuts the current one off mid-way. Lines logged while
+  // one is scrolling queue up (oldest first; the ring holds the last 7).
+  static char cur[sizeof(gLog[0])] = "";
+  static uint32_t curSeq = 0, passStart = 0;
+  static int curW = 0;
+  if (curSeq == 0 || (ms - passStart) / 30 >= static_cast<uint32_t>(curW + 130)) {
+    if (gLogCount > curSeq) {
+      uint32_t next = curSeq + 1;
+      if (gLogCount - next >= kLogLines) next = gLogCount - kLogLines + 1;  // fell out of the ring
+      const int idx = (gLogHead + kLogLines - static_cast<int>(gLogCount - next) - 1) % kLogLines;
+      strncpy(cur, gLog[idx], sizeof(cur) - 1);
+      curSeq = next;
+    }
+    curW = textWidth(kFontTiny, cur);
+    passStart = ms;
+  }
+  const char* line = cur;
+  const int tx = 120 - static_cast<int>((ms - passStart) / 30);
   c.fillRect(0, 110, 120, 6, col::BLACK);
   drawText(c, kFontTiny, tx, 111, line, logColor(line));
 
@@ -1195,6 +1212,7 @@ void termLog(const char* fmt, ...) {
   vsnprintf(gLog[gLogHead], sizeof(gLog[0]), fmt, ap);
   va_end(ap);
   gLogHead = (gLogHead + 1) % kLogLines;
+  ++gLogCount;
 }
 
 void Shell::begin(const Services& svc) {
