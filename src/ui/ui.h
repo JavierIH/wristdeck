@@ -2,7 +2,7 @@
 //  ui.h - WRISTDECK shell: swipeable neon screens fed by a telemetry snapshot
 // -----------------------------------------------------------------------------
 //  Platform independent: screens never touch hardware. main.cpp fills a
-//  Telemetry snapshot each frame and implements Services (haptics, LED, GPS
+//  Telemetry snapshot each frame and implements Services (haptics, GPS
 //  power, CRT toggle) so the UI can trigger physical feedback.
 // =============================================================================
 #pragma once
@@ -74,11 +74,9 @@ struct AlarmConfig {
   bool enabled = false;
 };
 
-enum class LedCue : uint8_t { Flash, Heartbeat };
 
 struct Services {
   void (*haptic)(const uint8_t* effects, int count) = nullptr;
-  void (*led)(LedCue cue) = nullptr;
   void (*setGps)(bool on) = nullptr;
   void (*setCrt)(bool on) = nullptr;
   void (*saveAlarm)(const AlarmConfig& a) = nullptr;

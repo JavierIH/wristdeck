@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
   gT.quota5hReset = gT.nowEpoch + 2 * 3600 + 14 * 60;
   gT.quotaUpdated = gT.nowEpoch - 7 * 60;
 
-  ui::Services svc;  // no hardware: haptics / LED / radios are no-ops
+  ui::Services svc;  // no hardware: haptics / radios are no-ops
   gShell.begin(svc);
   ui::AlarmConfig al;
   al.hour = 7;

@@ -157,39 +157,12 @@ void bootScreen(const char* sensorMap, const char* touchMap) {
 }
 
 // ---- Status face -------------------------------------------------------------
-// ---- Haptics, notification LED, touch -----------------------------------------
+// ---- Haptics, touch -----------------------------------------
 ui::Shell gShell;
 ui::Telemetry gTele;
 bool gGpsManual = false;   // user switched the radio on from the SAT screen
 bool gGpsSynced = false;   // clock already synced during this radio session
-uint32_t gLedFlashUntil = 0;
-uint32_t gLedBootUntil = 0;
-hal::Axp202::ChargeLed gLedMode = hal::Axp202::ChargeLed::Charger;
-
-void setLed(hal::Axp202::ChargeLed m) {
-  if (m == gLedMode) return;
-  gLedMode = m;
-  gPmu.setChargeLed(m);
-}
-
-// The CHGLED pin as a status light: charger-driven while charging, fast blink
-// when the battery is low, slow heartbeat while the GPS radio is scanning,
-// short flashes on UI events.
-void updateLed(uint32_t now) {
-  using L = hal::Axp202::ChargeLed;
-  // Highest priority first. Our own signals win over the charger while active.
-  if (now < gLedFlashUntil) return setLed(L::On);                     // UI event
-  if (now < gLedBootUntil) return setLed(L::Blink4Hz);                // boot chatter
-  if (gShell.ringing()) return setLed((now / 250) & 1 ? L::On : L::Off);  // alarm strobe
-  if (gTele.battPct < 15 && !gTele.charging) return setLed(L::Blink4Hz);  // low battery
-  if (gHa.busy() && !gTele.haLinked) return setLed(L::Blink4Hz);       // linking Wi-Fi
-  if (gGps.powered() && !gTele.gpsLock) return setLed(L::Blink1Hz);     // GPS scanning
-  if (gTele.charging) return setLed(L::Charger);                       // charging
-  setLed(L::Off);
-}
-
 void svcHaptic(const uint8_t* fx, int n) { gHaptic.play(fx, n); }
-void svcLed(ui::LedCue) { gLedFlashUntil = millis() + 180; }  // long enough to see
 void svcGps(bool on) {
   if (on) {
     gGpsManual = true;
@@ -411,8 +384,6 @@ void setup() {
   gStepDay = gPrefs.getInt("step_day", -1);
   static const uint8_t kBootBuzz[] = {ui::hal_fx::kRamp, ui::hal_fx::kDouble};
   gHaptic.play(kBootBuzz, 2);
-  gPmu.setChargeLed(hal::Axp202::ChargeLed::Blink4Hz);  // boot: LED chatter
-  LOGI("LED", "CHGLED reg 0x32 = 0x%02X", gPmu.dev().read8(0x32));
 
   if (!gDisplay.begin(hal::board())) LOGE("TFT", "display init failed");
   gDisplay.setScanlines(true);
@@ -422,7 +393,6 @@ void setup() {
 
   ui::Services svc;
   svc.haptic = svcHaptic;
-  svc.led = svcLed;
   svc.setGps = svcGps;
   svc.setCrt = svcCrt;
   svc.saveAlarm = svcSaveAlarm;
@@ -436,8 +406,6 @@ void setup() {
   al.minute = gPrefs.getUChar("al_m", 30);
   al.enabled = gPrefs.getBool("al_on", false);
   gShell.setAlarm(al);
-  gLedMode = hal::Axp202::ChargeLed::Blink4Hz;
-  gLedBootUntil = millis() + 1500;
   gLastActivityMs = millis();
   gBlLevel = kBlFull;
   gHaptic.play(ui::hal_fx::kTransition);
@@ -530,7 +498,6 @@ void loop() {
       setScreen(true);
     }
   }
-  updateLed(millis());
   updateBacklight(millis());
 
   static uint32_t last = 0;

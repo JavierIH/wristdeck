@@ -56,9 +56,6 @@ uint8_t neon(int k) { return static_cast<uint8_t>(NEON + ((k % kNeonLen) + kNeon
 void haptic(std::initializer_list<uint8_t> fx) {
   if (gSvc.haptic) gSvc.haptic(fx.begin(), static_cast<int>(fx.size()));
 }
-void ledFlash() {
-  if (gSvc.led) gSvc.led(LedCue::Flash);
-}
 
 // ---- system log ---------------------------------------------------------------
 constexpr int kLogLines = 7;
@@ -395,7 +392,6 @@ void ttyTap(int x, int y, const Telemetry& t) {
   }
   termLog("> PING %d,%d ACK 0x%02X", x, y, static_cast<unsigned>(rnd() & 0xFF));
   haptic({hal_fx::kSharp});
-  ledFlash();
 }
 
 // =============================================================================
@@ -630,7 +626,6 @@ void byteTap(int x, int y, const Telemetry& t) {
     }
     termLog("> BYTE PETTED x%d", gPets);
     haptic({hal_fx::kPulse, hal_fx::kPulse, hal_fx::kPulse, hal_fx::kSoft});  // purr
-    ledFlash();
   } else {
     haptic({hal_fx::kSoft});
   }
@@ -709,7 +704,6 @@ void satTap(const Telemetry& t) {
   gSvc.setGps(!t.gpsOn);
   termLog("> GPS RADIO %s", t.gpsOn ? "OFF" : "ON");
   haptic({hal_fx::kDouble});
-  ledFlash();
 }
 
 // =============================================================================
@@ -792,7 +786,6 @@ void oracleTap(const Telemetry& t) {
   gAskStart = t.ms;
   termLog("> ORACLE QUERY #%d", next);
   haptic({hal_fx::kTriple, hal_fx::kRamp});
-  ledFlash();
 }
 
 // =============================================================================
@@ -858,7 +851,6 @@ void alarmTap(int x, int y) {
     gAlarm.enabled = !gAlarm.enabled;
     termLog("> ALARM %s %02d:%02d", gAlarm.enabled ? "ARMED" : "OFF", gAlarm.hour, gAlarm.minute);
     haptic({gAlarm.enabled ? hal_fx::kRamp : hal_fx::kSoft});
-    ledFlash();
   }
   gSnoozeH = gSnoozeM = -1;
   saveAlarm();
@@ -1027,7 +1019,6 @@ void homeTap(int x, int y, const Telemetry& t) {
   }
   if (queued) {
     haptic({hal_fx::kStrong});
-    ledFlash();
   } else {
     haptic({hal_fx::kSoft});
   }
@@ -1171,7 +1162,6 @@ void quotaRefresh(const Telemetry& t, bool force) {
   if (queued) gQuotaLastRefreshMs = t.ms;
   if (force) {
     haptic({queued ? hal_fx::kSharp : hal_fx::kSoft});
-    if (queued) ledFlash();
   }
 }
 
@@ -1335,7 +1325,6 @@ bool Shell::alarmTick(const Telemetry& t) {
     if (t.ms - gLastBuzz > 1300) {
       gLastBuzz = t.ms;
       haptic({hal_fx::kBuzz, hal_fx::kBuzz, hal_fx::kStrong, hal_fx::kStrong});
-      ledFlash();
     }
     if (t.ms - gRingStart > 5UL * 60 * 1000) stopAlarm(true);  // auto-snooze after 5 min
     return false;
