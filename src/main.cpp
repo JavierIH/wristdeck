@@ -132,28 +132,6 @@ void bootScreen(const char* sensorMap, const char* touchMap) {
 }
 
 // ---- Colour check: labelled blocks make a red/blue swap obvious --------------
-void colorCheck() {
-  struct Swatch {
-    const char* name;
-    uint8_t fill, ink;
-  };
-  static const Swatch kSwatches[] = {
-      {"RED", col::RED, col::WHITE},     {"GREEN", col::GREEN, col::BLACK},    {"BLUE", col::BLUE, col::WHITE},
-      {"YELLOW", col::YELLOW, col::BLACK}, {"CYAN", col::CYAN, col::BLACK}, {"MAGENTA", col::MAGENTA, col::BLACK},
-  };
-  gCanvas.clear(col::BLACK);
-  drawTextAligned(gCanvas, kFontTiny, 60, 2, "COLOR CHECK", col::SILVER, Align::Center);
-  for (int i = 0; i < 6; ++i) {
-    const int x = 2 + (i % 3) * 39, y = 10 + (i / 3) * 44;
-    gCanvas.fillRect(x, y, 38, 42, kSwatches[i].fill);
-    drawTextAligned(gCanvas, kFontTiny, x + 19, y + 18, kSwatches[i].name, kSwatches[i].ink, Align::Center);
-  }
-  gCanvas.fillRect(2, 100, 116, 18, col::WHITE);
-  drawTextAligned(gCanvas, kFontTiny, 60, 107, "WHITE", col::BLACK, Align::Center);
-  present();
-  delay(2500);
-}
-
 // ---- Clean power-off: explains how to come back before cutting the rails ----
 [[noreturn]] void powerOff() {
   LOGI("PWR", "power off requested (button long press)");
@@ -219,6 +197,7 @@ void svcGps(bool on) {
   }
 }
 void svcCrt(bool on) { gDisplay.setScanlines(on); }
+bool svcHaLink(bool on) { return on ? gHa.requestConnect() : gHa.requestDisconnect(); }
 bool svcHaToggle() { return gHa.requestToggle(); }
 bool svcHaRefresh() { return gHa.requestRefresh(); }
 void svcSaveAlarm(const ui::AlarmConfig& a) {
@@ -271,6 +250,9 @@ void fillTelemetry() {
   gHaStatus = gHa.status();
   t.haConfigured = gHa.configured();
   t.haBusy = gHa.busy();
+  t.haLinked = gHaStatus.linked;
+  t.haBackground = gHaStatus.background;
+  t.haSsid = gHaStatus.ssid;
   t.haPhase = static_cast<uint8_t>(gHaStatus.phase);
   t.haLight = static_cast<uint8_t>(gHaStatus.light);
   t.haRssi = gHaStatus.rssi;
@@ -357,7 +339,6 @@ void setup() {
   gDisplay.backlight().set(150);
   bootScreen(sensorMap, touchMap);
   LOGI("TFT", "frame push %lu us", static_cast<unsigned long>(gDisplay.lastPresentMicros()));
-  colorCheck();
 
   ui::Services svc;
   svc.haptic = svcHaptic;
@@ -365,6 +346,7 @@ void setup() {
   svc.setGps = svcGps;
   svc.setCrt = svcCrt;
   svc.saveAlarm = svcSaveAlarm;
+  svc.haLink = svcHaLink;
   svc.haToggle = svcHaToggle;
   svc.haRefresh = svcHaRefresh;
   gHa.begin();
