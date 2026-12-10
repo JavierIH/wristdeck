@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "hal/log.h"
+#include "net/ca_roots.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -22,8 +23,10 @@
 #define WD_HA_ENTITY "light.basement"
 #define WD_HA_LABEL "BASEMENT"
 #endif
-#ifndef WD_HA_QUOTA_SENSOR
-#define WD_HA_QUOTA_SENSOR "sensor.claude_quota"
+#if defined(WD_QUOTA_URL) && defined(WD_QUOTA_TOKEN)
+#define WD_QUOTA_CONFIGURED 1
+#else
+#define WD_QUOTA_CONFIGURED 0
 #endif
 
 namespace net {
@@ -153,6 +156,27 @@ float numberAfter(const String& body, const char* key) {
   return strtof(body.c_str() + i, nullptr);
 }
 
+#if WD_QUOTA_CONFIGURED
+// GET the Claude quota from the quota endpoint. The
+// certificate is verified against the pinned ISRG roots, so the read token is
+// only ever sent to the real endpoint.
+int fetchQuota(String* body) {
+  WiFiClientSecure tls;  // declared before HTTPClient: must outlive it
+  HTTPClient http;
+  tls.setCACert(kIsrgRoots);
+  tls.setHandshakeTimeout(kHttpTimeoutMs / 1000);
+  http.setTimeout(kHttpTimeoutMs);
+  http.setConnectTimeout(kHttpTimeoutMs);
+  http.setReuse(false);
+  if (!http.begin(tls, WD_QUOTA_URL)) return -101;
+  http.addHeader("Authorization", "Bearer " WD_QUOTA_TOKEN);
+  const int code = http.GET();
+  if (code == 200) *body = http.getString();
+  http.end();
+  return code;
+}
+#endif
+
 // One HTTP exchange. Returns the status code (or a negative HTTPClient error).
 int exchange(const char* method, const String& path, const String& payload, String* body) {
   const String url = String(WD_HA_URL) + path;
@@ -220,17 +244,23 @@ bool doRequest(Cmd cmd, bool background = false) {
       code = gc;  // for a toggle, the toggle itself already succeeded
     }
   }
-  // The Claude quota sensor (optional) rides along on every refresh.
-  float qWeek = NAN, q5h = NAN, qWeekReset = NAN, q5hReset = NAN;
-  if (code >= 200 && code < 300 && cmd != Cmd::Toggle) {
+  // The Claude quota rides along on every refresh. It comes from the quota endpoint,
+  // not from HA, so it also works away from home (e.g. on a phone hotspot).
+  float qWeek = NAN, q5h = NAN, qWeekReset = NAN, q5hReset = NAN, qUpdated = NAN;
+#if WD_QUOTA_CONFIGURED
+  if (cmd != Cmd::Toggle) {
     String qbody;
-    if (exchange("GET", String("/api/states/") + WD_HA_QUOTA_SENSOR, "", &qbody) == 200) {
-      qWeek = numberAfter(qbody, "state");
+    const int qc = fetchQuota(&qbody);
+    if (qc == 200) {
+      qWeek = numberAfter(qbody, "week_pct");
       q5h = numberAfter(qbody, "five_hour_pct");
-      qWeekReset = numberAfter(qbody, "seven_day_resets_at");
+      qWeekReset = numberAfter(qbody, "week_resets_at");
       q5hReset = numberAfter(qbody, "five_hour_resets_at");
+      qUpdated = numberAfter(qbody, "updated_at");
     }
+    LOGI("HA", "quota endpoint -> http %d", qc);
   }
+#endif
   const bool ok = code >= 200 && code < 300;
   LOGI("HA", "%s -> http %d, state %d", cmd == Cmd::Toggle ? "toggle" : "refresh", code, static_cast<int>(light));
   char msg[24];
@@ -252,12 +282,14 @@ bool doRequest(Cmd cmd, bool background = false) {
     if (ok) {
       s.light = light;
       s.lastOkMs = millis();
-      if (!isnan(qWeek)) {
-        s.quotaWeek = qWeek;
-        s.quota5h = isnan(q5h) ? -1 : q5h;
-        s.quotaWeekReset = isnan(qWeekReset) ? 0 : static_cast<uint32_t>(qWeekReset);
-        s.quota5hReset = isnan(q5hReset) ? 0 : static_cast<uint32_t>(q5hReset);
-      }
+    }
+    if (!isnan(qWeek)) {  // independent of HA being reachable
+      s.quotaWeek = qWeek;
+      s.quota5h = isnan(q5h) ? -1 : q5h;
+      s.quotaWeekReset = isnan(qWeekReset) ? 0 : static_cast<uint32_t>(qWeekReset);
+      s.quota5hReset = isnan(q5hReset) ? 0 : static_cast<uint32_t>(q5hReset);
+      s.quotaUpdated = isnan(qUpdated) ? 0 : static_cast<uint32_t>(qUpdated);
+      ++s.quotaSeq;
     }
     s.phase = ok ? HaPhase::Done : HaPhase::Error;
     s.background = background;

@@ -26,11 +26,13 @@ struct HaStatus {
   uint32_t seq = 0;           // bumps every time a request finishes
   uint32_t lastOkMs = 0;      // millis() of the last successful exchange
   char msg[24] = "";          // short human readable result
-  // Claude plan usage from sensor.claude_quota (the status line)
+  // Claude plan usage from the quota endpoint
   float quotaWeek = -1;       // % of the 7-day limit used, -1 = unknown
   float quota5h = -1;
   uint32_t quotaWeekReset = 0;  // unix epoch seconds
   uint32_t quota5hReset = 0;
+  uint32_t quotaUpdated = 0;  // unix epoch the PC last pushed it
+  uint32_t quotaSeq = 0;      // bumps on every fresh quota
 };
 
 class HomeAssistant {

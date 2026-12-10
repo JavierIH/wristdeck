@@ -22,8 +22,9 @@
 #define WD_HA_ENTITY "light.basement"
 #define WD_HA_LABEL "BASEMENT"
 
-// Sensor written by the status line (QUOTA screen).
-// #define WD_HA_QUOTA_SENSOR "sensor.claude_quota"
+// Claude quota endpoint and its READ token (QUOTA screen).
+// #define WD_QUOTA_URL "https://example.com/v1/quota"
+// #define WD_QUOTA_TOKEN "..."
 
 // Only for https:// with a self-signed certificate: skip certificate checks.
 // #define WD_HA_TLS_INSECURE 1
