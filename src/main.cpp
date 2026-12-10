@@ -6,6 +6,7 @@
 //  The side button toggles the screen (backlight + panel sleep).
 // =============================================================================
 #include <Arduino.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <stdarg.h>
 #include <time.h>
@@ -16,10 +17,14 @@
 #include "hal/axp202.h"
 #include "hal/board.h"
 #include "hal/display.h"
+#include "hal/drv2605.h"
+#include "hal/ft6336.h"
 #include "hal/gps.h"
+#include "hal/imu.h"
 #include "hal/i2c_dev.h"
 #include "hal/log.h"
 #include "hal/pcf8563.h"
+#include "ui/ui.h"
 
 using namespace gfx;
 
@@ -28,6 +33,11 @@ hal::Axp202 gPmu;
 hal::Display gDisplay;
 hal::Pcf8563 gRtc;
 hal::Gps gGps;
+hal::Drv2605 gHaptic;
+hal::Ft6336 gTouch;
+hal::Imu gImu;
+Preferences gPrefs;
+int gStepDay = -1;  // day-of-year the step counter belongs to
 bool gTimeValid = false;          // system clock holds a real date
 uint32_t gLastGpsAttemptMs = 0;   // when the GPS was last switched on for a sync
 constexpr uint32_t kGpsSyncTimeoutMs = 15UL * 60 * 1000;  // give up after 15 min without a fix
@@ -99,6 +109,9 @@ void bootScreen(const char* sensorMap, const char* touchMap) {
   snprintf(line, sizeof(line), "%.2fV %d%%", gPmu.batteryMillivolts() / 1000.0f, gPmu.fuelGaugePercent());
   post("BATT", line, true);
   post("RTC", gTimeValid ? "PCF8563 SYNCED" : "PCF8563 NO TIME", gTimeValid);
+  post("HAPTIC", gHaptic.present() ? "DRV2605 ARMED" : "MISSING", gHaptic.present());
+  post("TOUCH", gTouch.present() ? "FT6336 LIVE" : "MISSING", gTouch.present());
+  post("IMU", gImu.present() ? "BMA423 PEDO" : "MISSING", gImu.present());
   post("GNSS", gGps.powered() ? "L76K SCANNING" : "NOT FITTED", true);
 
   gCanvas.hline(4, 115, y + 1, col::PURPLE);
@@ -163,154 +176,97 @@ void colorCheck() {
 }
 
 // ---- Status face -------------------------------------------------------------
-// ---- TERMINAL face: green phosphor, deliberately overloaded ------------------
-uint32_t gRng = 0x13371337;
-uint32_t rnd() {
-  gRng ^= gRng << 13;
-  gRng ^= gRng >> 17;
-  gRng ^= gRng << 5;
-  return gRng;
+// ---- Haptics, notification LED, touch -----------------------------------------
+ui::Shell gShell;
+ui::Telemetry gTele;
+bool gGpsManual = false;   // user switched the radio on from the SAT screen
+bool gGpsSynced = false;   // clock already synced during this radio session
+uint32_t gLedFlashUntil = 0;
+hal::Axp202::ChargeLed gLedMode = hal::Axp202::ChargeLed::Charger;
+
+void setLed(hal::Axp202::ChargeLed m) {
+  if (m == gLedMode) return;
+  gLedMode = m;
+  gPmu.setChargeLed(m);
 }
 
-constexpr int kLogLines = 7;
-char gLog[kLogLines][32];
-int gLogHead = 0;
-float gCurHist[40];
-int gCurHead = 0;
-
-void logPush(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(gLog[gLogHead], sizeof(gLog[0]), fmt, ap);
-  va_end(ap);
-  gLogHead = (gLogHead + 1) % kLogLines;
+// The CHGLED pin as a status light: charger-driven while charging, fast blink
+// when the battery is low, slow heartbeat while the GPS radio is scanning,
+// short flashes on UI events.
+void updateLed(uint32_t now) {
+  using L = hal::Axp202::ChargeLed;
+  if (now < gLedFlashUntil) return setLed(L::On);
+  if (gTele.charging) return setLed(L::Charger);
+  if (gTele.battPct < 15) return setLed(L::Blink4Hz);
+  if (gGps.powered()) return setLed(L::Blink1Hz);
+  setLed(L::Off);
 }
 
-void tickTelemetry(uint32_t s, float mv, float ma, bool charging) {
-  gCurHist[gCurHead] = ma;
-  gCurHead = (gCurHead + 1) % 40;
-  static const char* const kNoise[] = {"ICE PROBE.......OK", "DAEMON BYTE: AWAKE", "TRACE ROUTE 7 HOPS",
-                                       "UPLINK  ---  NONE", "SECTOR 0x7F CLEAN", "NEURAL BUS SYNC",
-                                       "ENTROPY POOL 98%", "WATCHDOG FED", "GHOST PROC IDLE",
-                                       "FIREWALL: HOLDING", "SAT SCAN DEFERRED", "CACHE FLUSH OK"};
-  switch (s % 4) {
-    case 0: logPush("> PMU %.2fV %s%.0fMA", mv / 1000.0f, charging ? "+" : "-", ma); break;
-    case 1: logPush("> HEAP %uK CPU %uMHZ", unsigned(ESP.getFreeHeap() / 1024), unsigned(getCpuFrequencyMhz())); break;
-    case 2:
-      if (gGps.powered()) {
-        const auto& f = gGps.fix();
-        logPush("> GPS %s SAT %d/%d NMEA %lu", f.timeValid ? "LOCK" : "SCAN", f.satsUsed, f.satsInView,
-                static_cast<unsigned long>(f.sentences));
-      } else {
-        logPush("> DIE %.1fC RAIL 0x%02X", gPmu.dieTemperatureC(), gPmu.railMask() & 0xFF);
-      }
-      break;
-    default: logPush("> %s", kNoise[rnd() % 12]); break;
+void svcHaptic(const uint8_t* fx, int n) { gHaptic.play(fx, n); }
+void svcLed(ui::LedCue) { gLedFlashUntil = millis() + 70; }
+void svcGps(bool on) {
+  if (on) {
+    gGpsManual = true;
+    gGpsSynced = false;
+    gGps.powerOn(gPmu);
+    gLastGpsAttemptMs = millis();
+  } else {
+    gGpsManual = false;
+    gGps.powerOff(gPmu);
   }
 }
+void svcCrt(bool on) { gDisplay.setScanlines(on); }
+void svcSaveAlarm(const ui::AlarmConfig& a) {
+  gPrefs.putUChar("al_h", a.hour);
+  gPrefs.putUChar("al_m", a.minute);
+  gPrefs.putBool("al_on", a.enabled);
+}
 
-void drawFace() {
-  const uint32_t ms = millis();
-  const uint32_t s = ms / 1000;
+void fillTelemetry() {
+  ui::Telemetry& t = gTele;
+  t.ms = millis();
   hal::Axp202::Status st;
   gPmu.readStatus(st);
-  const float mv = gPmu.batteryMillivolts();
-  const float ma = st.charging ? gPmu.chargeCurrentMilliamps() : gPmu.dischargeCurrentMilliamps();
-  int pct = gPmu.fuelGaugePercent();
-  if (pct < 0) pct = 0;
-  static uint32_t lastTick = ~0u;
-  if (s != lastTick) {
-    lastTick = s;
-    tickTelemetry(s, mv, ma, st.charging);
-  }
-
-  const uint8_t HI = col::GREEN, MID = col::MATRIX, LO = col::MOSS, ACC = col::AMBER;
-  char b[40];
-  gCanvas.clear(col::BLACK);
-
-  // header bar (inverse video)
-  gCanvas.fillRect(0, 0, 120, 7, MID);
-  drawText(gCanvas, kFontTiny, 1, 1, "WRISTDECK://TTY0", col::BLACK);
-  snprintf(b, sizeof(b), "%s%d%%", st.charging ? "\x85" : "", pct);
-  drawTextAligned(gCanvas, kFontTiny, 119, 1, b, col::BLACK, Align::Right);
-
-  // left hex dump column, scrolling
-  for (int r = 0; r < 18; ++r) {
-    const uint32_t v = (s * 2654435761u) ^ ((r + s) * 40503u);
-    snprintf(b, sizeof(b), "%02X", unsigned((v >> (r % 24)) & 0xFF));
-    drawText(gCanvas, kFontTiny, 1, 9 + r * 6, b, (r + s) % 5 == 0 ? HI : LO);
-  }
-  gCanvas.vline(10, 8, 119, LO);
-
-  // big clock with ghost segments
-  struct tm lt = {};
+  t.charging = st.charging;
+  t.usb = st.vbusPresent;
+  t.battMv = gPmu.batteryMillivolts();
+  t.battMa = st.charging ? gPmu.chargeCurrentMilliamps() : gPmu.dischargeCurrentMilliamps();
+  t.battPct = gPmu.fuelGaugePercent();
+  if (t.battPct < 0) t.battPct = 0;
+  t.dieC = gPmu.dieTemperatureC();
+  t.rails = gPmu.railMask();
+  t.timeValid = gTimeValid;
   if (gTimeValid) {
     const time_t now = time(nullptr);
-    localtime_r(&now, &lt);
-    snprintf(b, sizeof(b), "%02d:%02d", lt.tm_hour, lt.tm_min);
-  } else {
-    snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)((s / 60) % 100), (unsigned long)(s % 60));
+    localtime_r(&now, &t.local);
   }
-  drawText(gCanvas, kFontSeg, 14, 10, "88:88", col::MOSS);
-  drawText(gCanvas, kFontSeg, 14, 10, b, HI);
-  if (gTimeValid) {
-    static const char* const kDays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-    static const char* const kMonths[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
-                                          "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
-    snprintf(b, sizeof(b), "%s %02d %s", kDays[lt.tm_wday], lt.tm_mday, kMonths[lt.tm_mon]);
-    drawText(gCanvas, kFontTiny, 14, 35, b, MID);
-    snprintf(b, sizeof(b), ":%02d", lt.tm_sec);
-    drawText(gCanvas, kFontTiny, 60, 35, b, ACC);
-  } else {
-    drawText(gCanvas, kFontTiny, 14, 35, gGps.powered() ? "NO SYNC: GPS SCAN" : "NO SYNC: UPTIME", col::RED);
+  t.gpsPresent = gGps.available();
+  t.gpsOn = gGps.powered();
+  const auto& f = gGps.fix();
+  t.gpsLock = t.gpsOn && f.posValid;
+  t.satsUsed = t.gpsOn ? f.satsUsed : 0;
+  t.satsView = t.gpsOn ? f.satsInView : 0;
+  t.nmea = t.gpsOn ? f.sentences : 0;
+  t.lat = f.lat;
+  t.lon = f.lon;
+  t.heapK = ESP.getFreeHeap() / 1024;
+  t.cpuMhz = getCpuFrequencyMhz();
+  t.crt = gDisplay.scanlines();
+  // steps: the BMA423 counts forever, reset it when the local day changes
+  if (gTimeValid && gImu.present() && t.local.tm_yday != gStepDay) {
+    if (gStepDay >= 0) {
+      gImu.resetSteps();
+      ui::termLog("> NEW DAY. STEP LOG ROTATED");
+    }
+    gStepDay = t.local.tm_yday;
+    gPrefs.putInt("step_day", gStepDay);
   }
+  t.stepsToday = gImu.steps();
+}
 
-  // right status column
-  const int rx = 86;
-  gCanvas.rect(rx, 9, 33, 34, LO);
-  snprintf(b, sizeof(b), "%.2fV", mv / 1000.0f);
-  drawText(gCanvas, kFontTiny, rx + 2, 11, b, HI);
-  snprintf(b, sizeof(b), "%.0fMA", ma);
-  drawText(gCanvas, kFontTiny, rx + 2, 17, b, st.charging ? ACC : HI);
-  drawText(gCanvas, kFontTiny, rx + 2, 23, st.vbusPresent ? "USB:ON" : "USB:--", MID);
-  drawText(gCanvas, kFontTiny, rx + 2, 29, gGps.powered() ? ((ms / 500) & 1 ? "GPS:\x85" : "GPS: ") : "GPS:--",
-           gGps.powered() ? ACC : MID);
-  // battery bar, 10 cells
-  for (int i = 0; i < 10; ++i)
-    gCanvas.fillRect(rx + 2 + i * 3, 36, 2, 5, i * 10 < pct ? (pct > 20 ? HI : col::RED) : LO);
-
-  // current sparkline
-  gCanvas.rect(14, 42, 105, 16, LO);
-  drawText(gCanvas, kFontTiny, 16, 44, "I", MID);
-  float peak = 1;
-  for (float v : gCurHist) peak = v > peak ? v : peak;
-  for (int i = 0; i < 40; ++i) {
-    const float v = gCurHist[(gCurHead + i) % 40];
-    const int h = int(v / peak * 12.0f);
-    gCanvas.vline(22 + i * 2, 56 - h, 56, i == 39 ? ACC : MID);
-  }
-  for (int x = 15; x < 118; x += 4) gCanvas.pset(x, 50, LO);
-
-  // scrolling log with blinking cursor
-  for (int i = 0; i < kLogLines; ++i) {
-    const char* line = gLog[(gLogHead + i) % kLogLines];
-    drawText(gCanvas, kFontTiny, 14, 61 + i * 6, line, i == kLogLines - 1 ? HI : MID);
-  }
-  const int cy = 61 + kLogLines * 6;
-  drawText(gCanvas, kFontTiny, 14, cy, "ROOT@DECK:~$", HI);
-  if ((ms / 400) & 1) gCanvas.fillRect(14 + textWidth(kFontTiny, "ROOT@DECK:~$") + 2, cy, 3, 5, HI);
-
-  // footer: fake load meters
-  for (int i = 0; i < 6; ++i) {
-    const int w = 2 + int(rnd() % 14);
-    gCanvas.fillRect(14 + i * 17, 115, w, 3, i % 2 ? MID : LO);
-  }
-  // random glitch line
-  if (rnd() % 7 == 0) {
-    const int gy = 8 + int(rnd() % 110);
-    uint8_t* row = gCanvas.row(gy);
-    memmove(row + 3, row, 117);
-  }
+void renderFrame() {
+  fillTelemetry();
+  gShell.draw(gCanvas, gPalette, gTele);
   present();
 }
 
@@ -319,9 +275,12 @@ void setScreen(bool on) {
   gScreenOn = on;
   if (on) {
     gDisplay.wake();
-    drawFace();
+    gTouch.activeMode();
+    renderFrame();
     gDisplay.backlight().set(150);
+    gHaptic.play(ui::hal_fx::kSoft);
   } else {
+    gTouch.monitorMode();
     gDisplay.backlight().set(0);
     gDisplay.sleep();
   }
@@ -362,12 +321,36 @@ void setup() {
   hal::i2cScan(Wire, sensorMap, sizeof(sensorMap));
   hal::i2cScan(Wire1, touchMap, sizeof(touchMap));
 
+  if (hal::board().hasDrv2605) gHaptic.begin(Wire, gPmu);
+  gTouch.begin(Wire1);
+  gImu.begin();
+  gPrefs.begin("wristdeck", false);
+  gStepDay = gPrefs.getInt("step_day", -1);
+  static const uint8_t kBootBuzz[] = {ui::hal_fx::kRamp, ui::hal_fx::kDouble};
+  gHaptic.play(kBootBuzz, 2);
+  gPmu.setChargeLed(hal::Axp202::ChargeLed::Blink4Hz);  // boot: LED chatter
+
   if (!gDisplay.begin(hal::board())) LOGE("TFT", "display init failed");
   gDisplay.setScanlines(true);
   gDisplay.backlight().set(150);
   bootScreen(sensorMap, touchMap);
   LOGI("TFT", "frame push %lu us", static_cast<unsigned long>(gDisplay.lastPresentMicros()));
   colorCheck();
+
+  ui::Services svc;
+  svc.haptic = svcHaptic;
+  svc.led = svcLed;
+  svc.setGps = svcGps;
+  svc.setCrt = svcCrt;
+  svc.saveAlarm = svcSaveAlarm;
+  gShell.begin(svc);
+  ui::AlarmConfig al;
+  al.hour = gPrefs.getUChar("al_h", 7);
+  al.minute = gPrefs.getUChar("al_m", 30);
+  al.enabled = gPrefs.getBool("al_on", false);
+  gShell.setAlarm(al);
+  gLedMode = hal::Axp202::ChargeLed::Blink4Hz;
+  gHaptic.play(ui::hal_fx::kTransition);
 }
 
 void loop() {
@@ -379,7 +362,13 @@ void loop() {
     const uint64_t irq = gPmu.readIrq();
     gPmu.clearIrq(irq ? irq : ~0ull);
     if (irq & hal::Axp202::Irq::PekLong) powerOff();
-    if (irq & hal::Axp202::Irq::PekShort) setScreen(!gScreenOn);
+    if (irq & hal::Axp202::Irq::PekShort) {
+      if (gShell.ringing()) {
+        gShell.stopAlarm(false);
+      } else {
+        setScreen(!gScreenOn);
+      }
+    }
     if (irq & (hal::Axp202::Irq::VbusInserted | hal::Axp202::Irq::VbusRemoved)) {
       LOGI("PWR", "usb %s", (irq & hal::Axp202::Irq::VbusInserted) ? "plugged" : "unplugged");
     }
@@ -388,7 +377,8 @@ void loop() {
   if (gGps.powered()) {
     gGps.poll();
     const auto& f = gGps.fix();
-    if (f.timeValid) {
+    if (f.timeValid && !gGpsSynced) {
+      gGpsSynced = true;
       struct tm t = {};
       t.tm_year = f.year - 1900;
       t.tm_mon = f.month - 1;
@@ -401,21 +391,54 @@ void loop() {
       gTimeValid = gRtc.toSystem();
       LOGI("GPS", "time sync %04d-%02d-%02d %02d:%02d:%02d UTC, %d sats, %.5f %.5f", f.year, f.month, f.day,
            f.hour, f.minute, f.second, f.satsUsed, f.lat, f.lon);
-      logPush("> GPS SYNC OK %02d:%02d UTC", f.hour, f.minute);
-      gGps.powerOff(gPmu);
-    } else if (millis() - gGps.onSinceMs() > kGpsSyncTimeoutMs) {
-      logPush("> GPS: NO FIX, RADIO OFF");
+      ui::termLog("> GPS SYNC OK %02d:%02d UTC", f.hour, f.minute);
+      static const uint8_t kSyncFx[] = {ui::hal_fx::kTriple, ui::hal_fx::kRamp};
+      gHaptic.play(kSyncFx, 2);
+      if (!gGpsManual) gGps.powerOff(gPmu);
+    } else if (!gGpsManual && !gGpsSynced && millis() - gGps.onSinceMs() > kGpsSyncTimeoutMs) {
+      ui::termLog("> GPS NO FIX, RADIO OFF");
       gGps.powerOff(gPmu);
     }
   } else if (gGps.available() && millis() - gLastGpsAttemptMs > kGpsResyncMs) {
     gLastGpsAttemptMs = millis();
+    gGpsSynced = false;
     gGps.powerOn(gPmu);
   }
 
-  static uint32_t last = 0;
-  if (gScreenOn && millis() - last >= 200) {
-    last = millis();
-    drawFace();
+  // ---- touch -> shell --------------------------------------------------------
+  if (gScreenOn) {
+    const hal::TouchEvent ev = gTouch.poll(millis());
+    if (ev.gesture != hal::Gesture::None) {
+      ui::InputKind k = ui::InputKind::Tap;
+      switch (ev.gesture) {
+        case hal::Gesture::LongPress: k = ui::InputKind::LongPress; break;
+        case hal::Gesture::SwipeLeft: k = ui::InputKind::SwipeLeft; break;
+        case hal::Gesture::SwipeRight: k = ui::InputKind::SwipeRight; break;
+        case hal::Gesture::SwipeUp: k = ui::InputKind::SwipeUp; break;
+        case hal::Gesture::SwipeDown: k = ui::InputKind::SwipeDown; break;
+        default: break;
+      }
+      LOGI("TOUCH", "gesture %d at %d,%d (d %d,%d)", static_cast<int>(ev.gesture), ev.x, ev.y, ev.dx, ev.dy);
+      gShell.input({k, ev.x, ev.y}, gTele);
+    }
   }
-  delay(20);
+  // ---- alarm: checked every second even with the screen off -------------------
+  static uint32_t lastAlarmCheck = 0;
+  if (millis() - lastAlarmCheck >= 1000) {
+    lastAlarmCheck = millis();
+    if (!gScreenOn) fillTelemetry();
+    if (gShell.alarmTick(gTele)) {
+      LOGI("ALARM", "ringing");
+      setScreen(true);
+    }
+  }
+  updateLed(millis());
+
+  static uint32_t last = 0;
+  if (gScreenOn && millis() - last >= gShell.frameMs()) {
+    last = millis();
+    renderFrame();
+  }
+  gHaptic.standby();
+  delay(gScreenOn ? 5 : 50);
 }
