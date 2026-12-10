@@ -1,0 +1,307 @@
+#include "net/home_assistant.h"
+
+#include <Arduino.h>
+#include <HTTPClient.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hal/log.h"
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#define WD_HA_CONFIGURED 1
+#else
+#define WD_HA_CONFIGURED 0
+#define WD_WIFI_SSID ""
+#define WD_WIFI_PASS ""
+#define WD_HA_URL ""
+#define WD_HA_TOKEN ""
+#define WD_HA_ENTITY "light.basement"
+#define WD_HA_LABEL "BASEMENT"
+#endif
+#ifndef WD_HA_QUOTA_SENSOR
+#define WD_HA_QUOTA_SENSOR "sensor.claude_quota"
+#endif
+
+namespace net {
+
+namespace {
+
+enum class Cmd : uint8_t { Toggle, Refresh };
+
+constexpr uint32_t kConnectTimeoutMs = 10000;
+constexpr uint16_t kHttpTimeoutMs = 6000;
+
+QueueHandle_t gQueue = nullptr;
+portMUX_TYPE gLock = portMUX_INITIALIZER_UNLOCKED;
+HaStatus gStatus;  // guarded by gLock
+volatile bool gBusy = false;
+volatile bool gPendingToggle = false;  // a toggle tapped while a refresh ran
+volatile Cmd gRunning = Cmd::Refresh;
+
+template <typename F>
+void mutate(F f) {
+  portENTER_CRITICAL(&gLock);
+  f(gStatus);
+  portEXIT_CRITICAL(&gLock);
+}
+
+void setPhase(HaPhase p, const char* msg) {
+  mutate([&](HaStatus& s) {
+    s.phase = p;
+    strncpy(s.msg, msg, sizeof(s.msg) - 1);
+    s.msg[sizeof(s.msg) - 1] = '\0';
+  });
+}
+
+void radioOff() {
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+}
+
+bool connectWifi() {
+  setPhase(HaPhase::Connecting, "LINKING WIFI");
+  WiFi.persistent(false);  // do not wear the flash with credentials
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(true);
+  WiFi.begin(WD_WIFI_SSID, WD_WIFI_PASS);
+  const uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - t0 > kConnectTimeoutMs) {
+      LOGW("HA", "wifi connect timeout (status %d)", static_cast<int>(WiFi.status()));
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  const int rssi = WiFi.RSSI();
+  mutate([&](HaStatus& s) { s.rssi = rssi; });
+  LOGI("HA", "wifi up in %lu ms, %d dBm", static_cast<unsigned long>(millis() - t0), rssi);
+  return true;
+}
+
+HaLight parseState(const String& body) {
+  // Minimal scan for "state":"on" - avoids pulling in a JSON library. The
+  // toggle answer lists every changed entity, so start at ours.
+  const int at = body.indexOf(String("\"") + WD_HA_ENTITY + "\"");
+  if (at < 0) return HaLight::Unknown;
+  const int k = body.indexOf("\"state\"", at);
+  if (k < 0) return HaLight::Unknown;
+  const int q = body.indexOf('"', body.indexOf(':', k) + 1);
+  if (q < 0) return HaLight::Unknown;
+  const int e = body.indexOf('"', q + 1);
+  if (e < 0) return HaLight::Unknown;
+  const String v = body.substring(q + 1, e);
+  if (v == "on") return HaLight::On;
+  if (v == "off") return HaLight::Off;
+  if (v == "unavailable") return HaLight::Unavailable;
+  return HaLight::Unknown;
+}
+
+// Number after "key": in a JSON body, or NAN (also for null / missing).
+float numberAfter(const String& body, const char* key) {
+  const String k = String("\"") + key + "\"";
+  int i = body.indexOf(k);
+  if (i < 0) return NAN;
+  i = body.indexOf(':', i + k.length());
+  if (i < 0) return NAN;
+  ++i;
+  while (i < static_cast<int>(body.length()) && (body[i] == ' ' || body[i] == '"')) ++i;
+  const char ch = i < static_cast<int>(body.length()) ? body[i] : 0;
+  if (!(ch == '-' || ch == '.' || (ch >= '0' && ch <= '9'))) return NAN;
+  return strtof(body.c_str() + i, nullptr);
+}
+
+// One HTTP exchange. Returns the status code (or a negative HTTPClient error).
+int exchange(const char* method, const String& path, const String& payload, String* body) {
+  const String url = String(WD_HA_URL) + path;
+  // The transports must outlive the HTTPClient: ~HTTPClient may still call
+  // stop() on them, so they are declared first and destroyed last.
+  WiFiClientSecure tls;
+  WiFiClient plain;
+  HTTPClient http;
+  http.setTimeout(kHttpTimeoutMs);
+  http.setConnectTimeout(kHttpTimeoutMs);
+  http.setReuse(false);
+  bool ok;
+  if (url.startsWith("https://")) {
+#if defined(WD_HA_TLS_INSECURE) && WD_HA_TLS_INSECURE
+    tls.setInsecure();
+    tls.setHandshakeTimeout(kHttpTimeoutMs / 1000);  // seconds; default is 120 s
+    ok = http.begin(tls, url);
+#else
+    return -100;  // rejected up front in runCommand()
+#endif
+  } else {
+    ok = http.begin(plain, url);
+  }
+  if (!ok) return -101;
+  http.addHeader("Authorization", "Bearer " WD_HA_TOKEN);
+  http.addHeader("Content-Type", "application/json");
+  const int code = http.sendRequest(method, payload);
+  if (body && code > 0) *body = http.getString();
+  http.end();
+  return code;
+}
+
+constexpr bool tlsRefused() {
+#if defined(WD_HA_TLS_INSECURE) && WD_HA_TLS_INSECURE
+  return false;
+#else
+  // Without a pinned CA the ESP32 cannot verify the server: refuse instead of
+  // sending the token to whoever answers.
+  return WD_HA_URL[0] == 'h' && WD_HA_URL[4] == 's';
+#endif
+}
+
+void runCommand(Cmd cmd) {
+  if (tlsRefused()) {
+    LOGE("HA", "https needs WD_HA_TLS_INSECURE (or a CA); refusing");
+    setPhase(HaPhase::Error, "HTTPS: SEE SECRETS");
+    mutate([](HaStatus& s) { ++s.seq; });
+    return;
+  }
+  if (!connectWifi()) {
+    radioOff();
+    setPhase(HaPhase::Error, "NO WIFI");
+    return;
+  }
+  setPhase(HaPhase::Requesting, cmd == Cmd::Toggle ? "SENDING TOGGLE" : "QUERYING STATE");
+  int code = 200;
+  HaLight light = HaLight::Unknown;
+  if (cmd == Cmd::Toggle) {
+    // homeassistant.toggle works for lights, switches, fans... any domain. HA
+    // answers with the states that changed, usually including ours.
+    String body;
+    code = exchange("POST", "/api/services/homeassistant/toggle",
+                    String("{\"entity_id\":\"") + WD_HA_ENTITY + "\"}", &body);
+    if (code >= 200 && code < 300) light = parseState(body);
+    // Otherwise give the integration a moment before asking for the state.
+    if (light == HaLight::Unknown) vTaskDelay(pdMS_TO_TICKS(700));
+  }
+  if (code >= 200 && code < 300 && light == HaLight::Unknown) {
+    String body;
+    const int gc = exchange("GET", String("/api/states/") + WD_HA_ENTITY, "", &body);
+    if (gc == 200) {
+      light = parseState(body);
+    } else if (cmd == Cmd::Refresh) {
+      code = gc;  // for a toggle, the toggle itself already succeeded
+    }
+  }
+  // Piggy-back on the same connection: the Claude quota sensor (optional).
+  float qWeek = NAN, q5h = NAN, qWeekReset = NAN, q5hReset = NAN;
+  if (code >= 200 && code < 300) {
+    String qbody;
+    const int qc = exchange("GET", String("/api/states/") + WD_HA_QUOTA_SENSOR, "", &qbody);
+    if (qc == 200) {
+      qWeek = numberAfter(qbody, "state");
+      q5h = numberAfter(qbody, "five_hour_pct");
+      qWeekReset = numberAfter(qbody, "seven_day_resets_at");
+      q5hReset = numberAfter(qbody, "five_hour_resets_at");
+    }
+  }
+  radioOff();
+  LOGI("HA", "%s -> http %d, state %d", cmd == Cmd::Toggle ? "toggle" : "refresh", code, static_cast<int>(light));
+
+  const bool ok = code >= 200 && code < 300;
+  char msg[24];
+  if (ok) {
+    snprintf(msg, sizeof(msg), "%s", light == HaLight::On ? "LIGHTS ON" : light == HaLight::Off ? "LIGHTS OFF" : "ACK");
+  } else if (code == 401) {
+    snprintf(msg, sizeof(msg), "BAD TOKEN");
+  } else if (code == 404) {
+    snprintf(msg, sizeof(msg), "NO SUCH ENTITY");
+  } else if (code < 0) {
+    snprintf(msg, sizeof(msg), "HA UNREACHABLE");
+  } else {
+    snprintf(msg, sizeof(msg), "HTTP %d", code);
+  }
+  mutate([&](HaStatus& s) {
+    s.httpCode = code;
+    if (ok) {
+      s.light = light;
+      s.lastOkMs = millis();
+      if (!isnan(qWeek)) {
+        s.quotaWeek = qWeek;
+        s.quota5h = isnan(q5h) ? -1 : q5h;
+        s.quotaWeekReset = isnan(qWeekReset) ? 0 : static_cast<uint32_t>(qWeekReset);
+        s.quota5hReset = isnan(q5hReset) ? 0 : static_cast<uint32_t>(q5hReset);
+      }
+    }
+    s.phase = ok ? HaPhase::Done : HaPhase::Error;
+    strncpy(s.msg, msg, sizeof(s.msg) - 1);
+    s.msg[sizeof(s.msg) - 1] = '\0';
+    ++s.seq;
+  });
+}
+
+void worker(void*) {
+  for (;;) {
+    Cmd cmd;
+    if (xQueueReceive(gQueue, &cmd, portMAX_DELAY) != pdTRUE) continue;
+    gRunning = cmd;
+    runCommand(cmd);
+    if (gPendingToggle) {
+      gPendingToggle = false;
+      runCommand(Cmd::Toggle);
+    }
+    gBusy = false;
+  }
+}
+
+bool enqueue(Cmd cmd) {
+  if (!gQueue || !WD_HA_CONFIGURED) return false;
+  if (gBusy) {
+    // Never drop a toggle the user asked for: run it right after.
+    // (A second tap during a toggle is ignored: it would undo the first.)
+    if (cmd == Cmd::Toggle && gRunning == Cmd::Refresh && !gPendingToggle) {
+      gPendingToggle = true;
+      return true;
+    }
+    return false;
+  }
+  gBusy = true;
+  if (xQueueSend(gQueue, &cmd, 0) != pdTRUE) {
+    gBusy = false;
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool HomeAssistant::begin() {
+  if (!WD_HA_CONFIGURED) {
+    LOGW("HA", "no include/secrets.h: Home Assistant disabled");
+    setPhase(HaPhase::Error, "NO CONFIG");
+    return false;
+  }
+  gQueue = xQueueCreate(1, sizeof(Cmd));
+  // TLS handshakes need a deep stack.
+  if (!gQueue || xTaskCreatePinnedToCore(worker, "ha", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+    LOGE("HA", "worker task create failed");
+    gQueue = nullptr;
+    setPhase(HaPhase::Error, "NO MEMORY");
+    return false;
+  }
+  LOGI("HA", "ready, entity %s at %s", WD_HA_ENTITY, WD_HA_URL);
+  return true;
+}
+
+bool HomeAssistant::configured() const { return WD_HA_CONFIGURED; }
+const char* HomeAssistant::label() const { return WD_HA_LABEL; }
+const char* HomeAssistant::entity() const { return WD_HA_ENTITY; }
+bool HomeAssistant::requestToggle() { return enqueue(Cmd::Toggle); }
+bool HomeAssistant::requestRefresh() { return enqueue(Cmd::Refresh); }
+bool HomeAssistant::busy() const { return gBusy; }
+
+HaStatus HomeAssistant::status() const {
+  portENTER_CRITICAL(&gLock);
+  HaStatus s = gStatus;
+  portEXIT_CRITICAL(&gLock);
+  return s;
+}
+
+}  // namespace net
