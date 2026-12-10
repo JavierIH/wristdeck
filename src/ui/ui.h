@@ -65,6 +65,7 @@ struct Telemetry {
   float quota5h = -1;          // % of the 5-hour limit used, -1 = unknown
   uint32_t quotaWeekReset = 0; // unix epoch seconds
   uint32_t quota5hReset = 0;
+  uint32_t quotaUpdated = 0;   // when the PC last pushed it (epoch)
   uint32_t nowEpoch = 0;       // 0 while the clock is not synced
 };
 

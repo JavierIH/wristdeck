@@ -266,10 +266,41 @@ void fillTelemetry() {
   t.haMsg = gHaStatus.msg;
   t.haLabel = gHa.label();
   t.haEntity = gHa.entity();
-  t.quotaWeek = gHaStatus.quotaWeek;
-  t.quota5h = gHaStatus.quota5h;
-  t.quotaWeekReset = gHaStatus.quotaWeekReset;
-  t.quota5hReset = gHaStatus.quota5hReset;
+  // Claude quota: fresh values are written to NVS, so the last known numbers
+  // (and how old they are) survive reboots and trips away from any Wi-Fi.
+  static uint32_t savedQuotaSeq = 0;
+  if (gHaStatus.quotaSeq != savedQuotaSeq) {
+    savedQuotaSeq = gHaStatus.quotaSeq;
+    gPrefs.putFloat("q_week", gHaStatus.quotaWeek);
+    gPrefs.putFloat("q_5h", gHaStatus.quota5h);
+    gPrefs.putUInt("q_wr", gHaStatus.quotaWeekReset);
+    gPrefs.putUInt("q_5r", gHaStatus.quota5hReset);
+    gPrefs.putUInt("q_upd", gHaStatus.quotaUpdated);
+  }
+  if (gHaStatus.quotaSeq) {
+    t.quotaWeek = gHaStatus.quotaWeek;
+    t.quota5h = gHaStatus.quota5h;
+    t.quotaWeekReset = gHaStatus.quotaWeekReset;
+    t.quota5hReset = gHaStatus.quota5hReset;
+    t.quotaUpdated = gHaStatus.quotaUpdated;
+  } else {
+    static bool loaded = false;
+    static float week = -1, five = -1;
+    static uint32_t wr = 0, fr = 0, upd = 0;
+    if (!loaded) {
+      loaded = true;
+      week = gPrefs.getFloat("q_week", -1);
+      five = gPrefs.getFloat("q_5h", -1);
+      wr = gPrefs.getUInt("q_wr", 0);
+      fr = gPrefs.getUInt("q_5r", 0);
+      upd = gPrefs.getUInt("q_upd", 0);
+    }
+    t.quotaWeek = week;
+    t.quota5h = five;
+    t.quotaWeekReset = wr;
+    t.quota5hReset = fr;
+    t.quotaUpdated = upd;
+  }
   t.nowEpoch = gTimeValid ? static_cast<uint32_t>(time(nullptr)) : 0;
 }
 

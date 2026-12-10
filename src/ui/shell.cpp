@@ -1128,8 +1128,16 @@ void quotaDraw(Canvas& c, const Telemetry& t) {
     snprintf(b, sizeof(b), "5H %s", b2);
     drawTextAligned(c, kFontTiny, 60, 98, b, col::STEEL, Align::Center);
   }
-  const char* foot = t.haBusy ? "SYNCING VIA HOME.LINK" : !t.haLinked ? "TAP = LINK + SYNC"
-                   : t.quotaWeek < 0 ? "RUN CLAUDE CODE + BRIDGE" : "TAP = REFRESH";
+  char age[28] = "";
+  if (t.quotaUpdated && t.nowEpoch > t.quotaUpdated) {
+    const uint32_t d = t.nowEpoch - t.quotaUpdated;
+    if (d < 120) snprintf(age, sizeof(age), "SYNCED JUST NOW");
+    else if (d < 7200) snprintf(age, sizeof(age), "SYNCED %luM AGO", (unsigned long)(d / 60));
+    else if (d < 172800) snprintf(age, sizeof(age), "SYNCED %luH AGO", (unsigned long)(d / 3600));
+    else snprintf(age, sizeof(age), "SYNCED %luD AGO", (unsigned long)(d / 86400));
+  }
+  const char* foot = t.haBusy ? "SYNCING..." : t.quotaWeek < 0 ? (t.haLinked ? "NO DATA: RUN CLAUDE CODE" : "TAP = LINK + SYNC")
+                   : age[0] ? age : t.haLinked ? "TAP = REFRESH" : "TAP = LINK + SYNC";
   drawTextAligned(c, kFontTiny, 60, 108, foot, t.haBusy ? uint8_t(col::AMBER) : uint8_t(col::GRAPHITE), Align::Center);
   pageDots(c);
 }
