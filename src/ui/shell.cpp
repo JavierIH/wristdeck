@@ -26,8 +26,8 @@ namespace {
 // ---- shared state -------------------------------------------------------------
 Services gSvc;
 int gScreen = 0;
-constexpr int kScreens = 5;
-const char* const kNames[kScreens] = {"TTY0", "BYTE", "SAT", "ORACLE", "ALARM"};
+constexpr int kScreens = 7;
+const char* const kNames[kScreens] = {"TTY0", "BYTE", "SAT", "ORACLE", "ALARM", "HOME", "QUOTA"};
 uint32_t gTransitionStart = 0;
 int gTransitionDir = 0;
 bool gTransition = false;
@@ -282,49 +282,69 @@ const char* mood(const Telemetry& t, const char* const** lines, int* n) {
 #undef PICK
 }
 
-void drawGhost(Canvas& c, int cx, int cy, uint32_t ms, const char* moodName, uint8_t body) {
-  // body: dome + skirt with animated waves
-  c.fillCircle(cx, cy, 15, body);
-  c.fillRect(cx - 15, cy, 31, 14, body);
-  const int phase = static_cast<int>(ms / 150) & 3;
-  for (int i = 0; i < 6; ++i) {
-    const int x = cx - 15 + i * 5 + (phase & 1);
-    if ((i + phase / 2) & 1) c.fillRect(x, cy + 14, 4, 3, body);
+// BYTE is a little terracotta pixel critter (a homage to the Claude Code
+// mascot): boxy body, stubby arms, four tiny legs. Palette slots set in draw().
+constexpr uint8_t kClay = col::APP + 16, kClayDark = col::APP + 17, kClayLight = col::APP + 18,
+                  kClayPale = col::APP + 19, kInk = col::APP + 20;
+
+void drawCritter(Canvas& c, int cx, int cy, uint32_t ms, const char* moodName) {
+  const bool nervous = !strcmp(moodName, "NERVOUS");
+  const bool sleeping = !strcmp(moodName, "DREAMING");
+  const bool happy = !strcmp(moodName, "HAPPY") || !strcmp(moodName, "HYPER");
+  const bool stuffed = !strcmp(moodName, "STUFFED");
+  const uint8_t clay = nervous ? kClayPale : kClay;
+  const int w = stuffed ? 16 : 14;  // half width: a round belly after the goal
+
+  // legs: walking shuffle, still while asleep
+  const int step = sleeping ? 0 : static_cast<int>(ms / 160) & 1;
+  const int legX[4] = {-11, -5, 3, 9};
+  for (int i = 0; i < 4; ++i) {
+    const int lift = ((i & 1) == step) ? 1 : 0;
+    c.fillRect(cx + legX[i], cy + 9, 3, 5 - lift, kClayDark);
   }
-  // highlights + outline glow
-  c.circle(cx, cy, 16, darkerTable()[body]);
-  c.fillRect(cx - 10, cy - 10, 3, 2, col::WHITE);
+  // body with simple pixel shading
+  c.fillRect(cx - w, cy - 10, 2 * w + 1, 19, clay);
+  c.hline(cx - w + 1, cx + w - 1, cy - 11, clay);  // soft top corners
+  c.hline(cx - w + 2, cx + w - 2, cy - 10, kClayLight);
+  c.fillRect(cx - w, cy + 7, 2 * w + 1, 2, kClayDark);
+  // arms: wave when happy, droop when nervous
+  const int wave = happy ? ((ms / 120) & 1 ? -3 : 0) : (nervous ? 2 : 0);
+  c.fillRect(cx - w - 4, cy - 2 + wave, 4, 4, clay);
+  c.fillRect(cx + w + 1, cy - 2 - wave, 4, 4, clay);
+
   // eyes
   const bool blink = (ms % 3700) < 140;
-  const bool sleeping = !strcmp(moodName, "DREAMING");
   const int ex = gLookX;
   for (int side = -1; side <= 1; side += 2) {
-    const int x = cx + side * 6 + ex;
-    if (blink || sleeping) {
-      c.hline(x - 2, x + 2, cy - 1, col::BLACK);
+    const int x = cx + side * 6 + ex - 1;
+    if (sleeping || blink) {
+      c.hline(x, x + 2, cy - 3, kInk);
+    } else if (happy) {  // ^ ^
+      c.pset(x, cy - 3, kInk);
+      c.pset(x + 1, cy - 4, kInk);
+      c.pset(x + 2, cy - 3, kInk);
+    } else if (nervous) {  // tiny darting pupils
+      c.fillRect(x + ((ms / 200) & 1), cy - 4, 2, 2, kInk);
     } else {
-      c.fillRect(x - 2, cy - 5, 5, 6, col::BLACK);
-      c.fillRect(x - 1 + (ex > 0), cy - 4, 2, 2, col::WHITE);
+      c.fillRect(x, cy - 6, 3, 5, kInk);
+      c.pset(x + 1 + (ex > 0), cy - 5, col::WHITE);
     }
   }
-  // mouth by mood
-  if (!strcmp(moodName, "HAPPY") || !strcmp(moodName, "HYPER")) {
-    c.hline(cx - 4, cx + 4, cy + 5, col::BLACK);
-    c.hline(cx - 3, cx + 3, cy + 6, col::BLACK);
-    c.fillRect(cx - 11, cy + 2, 3, 2, col::HOTPINK);
-    c.fillRect(cx + 9, cy + 2, 3, 2, col::HOTPINK);
+  // cheeks + mouth
+  if (happy) {
+    c.fillRect(cx - 12, cy + 1, 3, 2, col::HOTPINK);
+    c.fillRect(cx + 10, cy + 1, 3, 2, col::HOTPINK);
+    c.hline(cx - 2, cx + 2, cy + 3, kInk);
   } else if (ms < gChompUntil) {
     const bool open = (ms / 90) & 1;
-    c.fillRect(cx - 3, cy + 4, 7, open ? 4 : 1, col::BLACK);
-  } else if (!strcmp(moodName, "NERVOUS")) {
-    for (int x = -4; x <= 4; ++x) c.pset(cx + x, cy + 6 + ((x + static_cast<int>(ms / 60)) & 1), col::BLACK);
-    c.fillRect(cx + 12, cy - 8 + static_cast<int>((ms / 120) % 6), 2, 3, col::ICE);  // sweat drop
+    c.fillRect(cx - 2, cy + 1, 5, open ? 4 : 1, kInk);
+  } else if (nervous) {
+    for (int x = -3; x <= 3; ++x) c.pset(cx + x, cy + 3 + ((x + static_cast<int>(ms / 60)) & 1), kInk);
+    c.fillRect(cx + w + 2, cy - 10 + static_cast<int>((ms / 120) % 6), 2, 3, col::ICE);  // sweat drop
   } else if (!strcmp(moodName, "HUNGRY")) {
-    c.hline(cx - 3, cx + 3, cy + 7, col::BLACK);
-    c.pset(cx - 4, cy + 6, col::BLACK);
-    c.pset(cx + 4, cy + 6, col::BLACK);
-  } else {
-    c.fillRect(cx - 1, cy + 5, 3, 2, col::BLACK);
+    c.fillRect(cx - 1, cy + 2, 3, 3, kInk);  // little "o"
+  } else if (!sleeping) {
+    c.hline(cx - 1, cx + 1, cy + 3, kInk);
   }
 }
 
@@ -370,8 +390,8 @@ void byteDraw(Canvas& c, const Telemetry& t) {
   const int jit = nervous ? static_cast<int>(rnd() % 3) - 1 : 0;
   const int gx = 42 + jit, gy = 58 + bob + (dreaming ? 6 : 0);
   // shadow
-  c.ditherRect(gx - 12, 92, 25, 3, col::INDIGO, 8);
-  drawGhost(c, gx, gy, ms, m, body);
+  c.ditherRect(gx - 14, 74, 29, 2, col::INDIGO, 8);
+  drawCritter(c, gx, gy, ms, m);
   if (dreaming) {  // floating Zzz
     for (int k = 0; k < 3; ++k) {
       const int ph = static_cast<int>((ms / 30 + k * 40) % 120);
@@ -431,7 +451,7 @@ void byteDraw(Canvas& c, const Telemetry& t) {
 
 void byteTap(int x, int y, const Telemetry& t) {
   gLookX = x < 36 ? -2 : (x > 48 ? 2 : 0);
-  if (x >= 22 && x <= 62 && y >= 36 && y <= 82) {
+  if (x >= 20 && x <= 64 && y >= 40 && y <= 76) {
     ++gPets;
     gLastPet = t.ms;
     gSpeechStart = 0;
@@ -694,6 +714,243 @@ void ringDraw(Canvas& c, const Telemetry& t) {
   }
 }
 
+// =============================================================================
+//  5 - HOME: Home Assistant light switch
+// =============================================================================
+constexpr int kBtnX = 60, kBtnY = 58, kBtnR = 26;
+uint32_t gHaSeenSeq = 0;
+uint32_t gHaResultMs = 0;
+uint32_t gHaLastRefreshMs = 0;
+bool gHaResultOk = false;
+
+void bulb(Canvas& c, int cx, int cy, bool lit, uint32_t ms) {
+  const uint8_t glass = lit ? uint8_t(col::YELLOW) : uint8_t(col::GRAPHITE);
+  c.fillCircle(cx, cy - 4, 9, glass);
+  c.fillRect(cx - 4, cy + 4, 9, 3, glass);
+  c.fillRect(cx - 4, cy + 8, 9, 2, col::SILVER);
+  c.fillRect(cx - 3, cy + 11, 7, 2, col::SILVER);
+  c.fillRect(cx - 1, cy + 13, 3, 1, col::STEEL);
+  // filament
+  c.line(cx - 3, cy + 2, cx - 1, cy - 4, lit ? uint8_t(col::WHITE) : uint8_t(col::ASH));
+  c.line(cx - 1, cy - 4, cx + 1, cy + 0, lit ? uint8_t(col::WHITE) : uint8_t(col::ASH));
+  c.line(cx + 1, cy + 0, cx + 3, cy - 4, lit ? uint8_t(col::WHITE) : uint8_t(col::ASH));
+  c.line(cx + 3, cy - 4, cx + 3, cy + 2, lit ? uint8_t(col::WHITE) : uint8_t(col::ASH));
+  if (lit) {
+    c.fillRect(cx - 6, cy - 9, 2, 3, col::WHITE);  // highlight
+    for (int k = 0; k < 8; ++k) {                  // rays
+      const float a = k * 0.7854f + ms / 1500.0f;
+      const int r0 = 13 + static_cast<int>((ms / 90 + k) % 3);
+      c.line(cx + static_cast<int>(cosf(a) * r0), cy - 4 + static_cast<int>(sinf(a) * r0),
+             cx + static_cast<int>(cosf(a) * (r0 + 4)), cy - 4 + static_cast<int>(sinf(a) * (r0 + 4)), col::AMBER);
+    }
+  }
+}
+
+void homeDraw(Canvas& c, const Telemetry& t) {
+  const uint32_t ms = t.ms;
+  const bool on = t.haLight == 1;
+  c.clear(col::BLACK);
+  // background: house "blueprint" lines, warm when the lights are on
+  for (int y = 10; y < 116; y += 6) c.hline(0, 119, y, on ? uint8_t(col::RAMP_SUNSET + 1) : uint8_t(col::NIGHT));
+  for (int x = 4; x < 120; x += 12) c.vline(x, 10, 115, on ? uint8_t(col::RAMP_SUNSET + 1) : uint8_t(col::NIGHT));
+  header(c, "HOME.LINK", t);
+
+  if (!t.haConfigured) {
+    drawTextAligned(c, kFontSmall, 60, 34, "NO CONFIG", col::RED, Align::Center);
+    drawTextAligned(c, kFontTiny, 60, 52, "COPY include/", col::SILVER, Align::Center);
+    drawTextAligned(c, kFontTiny, 60, 60, "secrets.example.h", col::CYAN, Align::Center);
+    drawTextAligned(c, kFontTiny, 60, 68, "TO secrets.h", col::SILVER, Align::Center);
+    drawTextAligned(c, kFontTiny, 60, 80, "AND REFLASH", (ms / 500) & 1 ? col::MAGENTA : col::PLUM, Align::Center);
+    pageDots(c);
+    return;
+  }
+
+  // the button
+  const bool busy = t.haBusy;
+  const bool err = t.haPhase == 4;
+  const bool flash = gHaResultMs && ms - gHaResultMs < 400;
+  c.fillCircle(kBtnX, kBtnY, kBtnR, on ? uint8_t(col::RAMP_SUNSET + 3) : uint8_t(col::DEEP));
+  c.circle(kBtnX, kBtnY, kBtnR, on ? uint8_t(col::YELLOW) : uint8_t(col::STEEL));
+  if (busy) {  // spinning neon arc while Wi-Fi / HTTP is in flight
+    for (int k = 0; k < 24; ++k) {
+      const float a = k * 0.2618f + ms / 180.0f;
+      const uint8_t cc = k < 10 ? neon(k + static_cast<int>(ms / 40)) : uint8_t(col::PLUM);
+      for (int r = kBtnR + 2; r <= kBtnR + 4; ++r)
+        c.pset(kBtnX + static_cast<int>(cosf(a) * r), kBtnY + static_cast<int>(sinf(a) * r), cc);
+    }
+  } else if (flash) {
+    c.circle(kBtnX, kBtnY, kBtnR + 3 + static_cast<int>((ms - gHaResultMs) / 60),
+             gHaResultOk ? uint8_t(col::LIME) : uint8_t(col::RED));
+  } else {
+    neonFrame(c, kBtnX - kBtnR - 4, kBtnY - kBtnR - 4, 2 * kBtnR + 9, 2 * kBtnR + 9, static_cast<int>(ms / 80));
+  }
+  bulb(c, kBtnX, kBtnY - 2, on, ms);
+
+  // labels
+  drawTextChroma(c, kFontSmall, 60 - textWidth(kFontSmall, t.haLabel) / 2, 90, t.haLabel, on ? col::YELLOW : col::CYAN);
+  const char* stateTxt = t.haLight == 1 ? "LIGHTS: ON" : t.haLight == 2 ? "LIGHTS: OFF"
+                       : t.haLight == 3 ? "LIGHTS: UNAVAILABLE" : "LIGHTS: ???";
+  const char* line = busy ? t.haMsg : (err ? t.haMsg : stateTxt);
+  const uint8_t lc = busy ? uint8_t(col::AMBER) : err ? ((ms / 300) & 1 ? uint8_t(col::RED) : uint8_t(col::BLOOD))
+                   : on ? uint8_t(col::YELLOW) : uint8_t(col::STEEL);
+  drawTextAligned(c, kFontTiny, 60, 101, line, lc, Align::Center);
+
+  // footer: rssi bars + age of the last answer
+  char b[24];
+  const int bars = t.haRssi == 0 ? 0 : t.haRssi > -55 ? 4 : t.haRssi > -67 ? 3 : t.haRssi > -78 ? 2 : 1;
+  for (int i = 0; i < 4; ++i) c.fillRect(3 + i * 3, 113 - i * 2, 2, 2 + i * 2, i < bars ? uint8_t(col::CYAN) : uint8_t(col::ASH));
+  if (t.haLastOkMs) {
+    const unsigned long age = (ms - t.haLastOkMs) / 1000;
+    if (age < 60) snprintf(b, sizeof(b), "%lus AGO", age);
+    else snprintf(b, sizeof(b), "%luM AGO", age / 60);
+    drawTextAligned(c, kFontTiny, 117, 110, b, col::GRAPHITE, Align::Right);
+  }
+  drawTextAligned(c, kFontTiny, 60, 10, "TAP BULB = TOGGLE", col::GRAPHITE, Align::Center);
+  pageDots(c);
+}
+
+void homeTap(int x, int y, const Telemetry& t) {
+  if (!t.haConfigured) {
+    haptic({hal_fx::kTriple});
+    return;
+  }
+  const int dx = x - kBtnX, dy = y - kBtnY;
+  const bool onButton = dx * dx + dy * dy <= (kBtnR + 6) * (kBtnR + 6);
+  bool queued = false;
+  if (onButton && gSvc.haToggle) {
+    queued = gSvc.haToggle();
+    if (queued) termLog("> HA TOGGLE %s", t.haEntity);
+  } else if (gSvc.haRefresh) {
+    queued = gSvc.haRefresh();
+    if (queued) gHaLastRefreshMs = t.ms;
+  }
+  if (queued) {
+    haptic({hal_fx::kStrong});
+    ledFlash();
+  } else {
+    haptic({hal_fx::kSoft});  // busy: already talking to HA
+  }
+}
+
+// Called when the HOME screen becomes visible: refresh the state if stale.
+void homeEnter(const Telemetry& t) {
+  if (!t.haConfigured || !gSvc.haRefresh) return;
+  if (gHaLastRefreshMs && t.ms - gHaLastRefreshMs < 60000) return;
+  if (gSvc.haRefresh()) gHaLastRefreshMs = t.ms;
+}
+
+// Feedback when a request completes (any screen).
+void homeTick(const Telemetry& t) {
+  if (t.haSeq == gHaSeenSeq) return;
+  const bool fresh = t.haLastOkMs == 0 || t.ms - t.haLastOkMs < 3000 || t.haPhase == 4;
+  gHaSeenSeq = t.haSeq;
+  gHaResultMs = t.ms;
+  gHaResultOk = t.haPhase == 3;
+  if (gHaResultOk) {
+    termLog("> HA ACK: %s", t.haMsg);
+    if (gScreen == 5 && fresh) haptic({hal_fx::kDouble});
+  } else {
+    termLog("> HA ERR: %s", t.haMsg);
+    if (gScreen == 5 && fresh) haptic({hal_fx::kBuzz});
+  }
+}
+
+// =============================================================================
+//  6 - QUOTA: Claude weekly usage
+// =============================================================================
+uint32_t gQuotaLastRefreshMs = 0;
+
+void fmtCountdown(char* b, size_t n, uint32_t resetAt, uint32_t now) {
+  if (!resetAt || !now) {
+    snprintf(b, n, "RESET: ???");
+    return;
+  }
+  if (resetAt <= now) {
+    snprintf(b, n, "RESET: NOW");
+    return;
+  }
+  const uint32_t d = resetAt - now;
+  if (d >= 86400) snprintf(b, n, "RESET %luD %02luH", (unsigned long)(d / 86400), (unsigned long)(d % 86400 / 3600));
+  else snprintf(b, n, "RESET %luH %02luM", (unsigned long)(d / 3600), (unsigned long)(d % 3600 / 60));
+}
+
+void quotaDraw(Canvas& c, const Telemetry& t) {
+  const uint32_t ms = t.ms;
+  c.clear(col::BLACK);
+  // falling token rain
+  for (int i = 0; i < 24; ++i) {
+    const uint32_t h = hash(i * 131 + 7);
+    const int x = static_cast<int>(h % 118);
+    const int y = static_cast<int>((h >> 9) % 120 + ms / (30 + h % 50)) % 112 + 8;
+    drawText(c, kFontTiny, x, y, (h & 1) ? "1" : "0", (h & 6) ? uint8_t(col::NIGHT) : uint8_t(col::PLUM));
+  }
+  header(c, "CLAUDE.QUOTA", t);
+  if (!t.haConfigured) {
+    drawTextAligned(c, kFontTiny, 60, 50, "NEEDS HOME.LINK CONFIG", col::RED, Align::Center);
+    pageDots(c);
+    return;
+  }
+  const int cx = 40, cy = 56, R = 26;
+  char b[40];
+  if (t.quotaWeek < 0) {
+    c.circle(cx, cy, R, col::GRAPHITE);
+    drawTextAligned(c, kFontSmall, cx, cy - 3, "??", col::GRAPHITE, Align::Center);
+  } else {
+    const float left = 100.0f - (t.quotaWeek > 100 ? 100 : t.quotaWeek);
+    // ring gauge: lit arc = what is left this week, clockwise from the top
+    const int segs = 48, lit = static_cast<int>(left / 100.0f * segs + 0.5f);
+    const uint8_t warm = left < 15 ? uint8_t(col::RED) : left < 40 ? uint8_t(col::AMBER) : uint8_t(kClay);
+    for (int k = 0; k < segs; ++k) {
+      const float a = -1.5708f + k * 6.2832f / segs;
+      const uint8_t cc = k < lit ? (k == lit - 1 && ((ms / 250) & 1) ? uint8_t(col::WHITE) : warm) : uint8_t(col::ASH);
+      for (int r = R - 4; r <= R; ++r) c.pset(cx + static_cast<int>(cosf(a) * r), cy + static_cast<int>(sinf(a) * r), cc);
+    }
+    neonFrame(c, cx - R - 4, cy - R - 4, 2 * R + 9, 2 * R + 9, static_cast<int>(ms / 90));
+    snprintf(b, sizeof(b), "%.0f%%", left);
+    drawTextAligned(c, kFontSmall, cx, cy - 6, b, col::WHITE, Align::Center);
+    drawTextAligned(c, kFontTiny, cx, cy + 4, "LEFT", col::SILVER, Align::Center);
+  }
+  // side panel
+  const int px = 76;
+  drawText(c, kFontTiny, px, 14, "WEEK", col::STEEL);
+  snprintf(b, sizeof(b), t.quotaWeek < 0 ? "--" : "%.0f%% USED", t.quotaWeek);
+  drawText(c, kFontTiny, px, 21, b, kClayLight);
+  drawText(c, kFontTiny, px, 32, "5 HOUR", col::STEEL);
+  if (t.quota5h >= 0) {
+    bar(c, px, 39, 13, static_cast<int>(100 - t.quota5h), t.quota5h > 85 ? uint8_t(col::RED) : uint8_t(col::CYAN), col::ASH);
+    snprintf(b, sizeof(b), "%.0f%% USED", t.quota5h);
+    drawText(c, kFontTiny, px, 46, b, col::CYAN);
+  } else {
+    drawText(c, kFontTiny, px, 39, "--", col::GRAPHITE);
+  }
+  // countdowns + status
+  fmtCountdown(b, sizeof(b), t.quotaWeekReset, t.nowEpoch);
+  drawTextAligned(c, kFontTiny, 60, 90, b, col::AMBER, Align::Center);
+  if (t.quota5hReset && t.quota5h >= 0) {
+    char b2[28];
+    fmtCountdown(b2, sizeof(b2), t.quota5hReset, t.nowEpoch);
+    snprintf(b, sizeof(b), "5H %s", b2);
+    drawTextAligned(c, kFontTiny, 60, 98, b, col::STEEL, Align::Center);
+  }
+  const char* foot = t.haBusy ? "SYNCING VIA HOME.LINK" : t.quotaWeek < 0 ? "RUN CLAUDE CODE + BRIDGE" : "TAP = REFRESH";
+  drawTextAligned(c, kFontTiny, 60, 108, foot, t.haBusy ? uint8_t(col::AMBER) : uint8_t(col::GRAPHITE), Align::Center);
+  pageDots(c);
+}
+
+void quotaRefresh(const Telemetry& t, bool force) {
+  if (!t.haConfigured || !gSvc.haRefresh) return;
+  if (!force && gQuotaLastRefreshMs && t.ms - gQuotaLastRefreshMs < 60000) return;
+  if (gSvc.haRefresh()) {
+    gQuotaLastRefreshMs = t.ms;
+    if (force) {
+      haptic({hal_fx::kSharp});
+      ledFlash();
+    }
+  } else if (force) {
+    haptic({hal_fx::kSoft});
+  }
+}
+
 // ---- telemetry-driven log -----------------------------------------------------
 const char* const kChatter[] = {"ICE PROBE ....... OK", "DAEMON BYTE AWAKE", "TRACE: 7 HOPS",
                                 "UPLINK: NONE", "SECTOR 0x7F CLEAN", "NEURAL BUS SYNC",
@@ -756,6 +1013,8 @@ void Shell::input(const Input& in, const Telemetry& t) {
       gTransitionDir = dir;
       haptic({hal_fx::kTransition});
       termLog("> SWITCH TO %s", kNames[gScreen]);
+      if (gScreen == 5) homeEnter(t);
+      if (gScreen == 6) quotaRefresh(t, false);
       break;
     }
     case InputKind::LongPress:
@@ -769,6 +1028,8 @@ void Shell::input(const Input& in, const Telemetry& t) {
       if (gScreen == 2) satTap(t);
       if (gScreen == 3) oracleTap(t);
       if (gScreen == 4) alarmTap(in.x, in.y);
+      if (gScreen == 5) homeTap(in.x, in.y, t);
+      if (gScreen == 6) quotaRefresh(t, true);
       break;
     default: haptic({hal_fx::kSoft}); break;
   }
@@ -780,15 +1041,23 @@ void Shell::draw(Canvas& c, Palette& p, const Telemetry& t) {
     palInit = true;
     p.ramp3(NEON, 8, hex(0x00F0FF), hex(0xB04CFF), hex(0xFF2BD6));
     p.ramp3(NEON + 8, 8, hex(0xFF2BD6), hex(0xFFB000), hex(0x00F0FF));
+    p.set(kClay, hex(0xD97757));
+    p.set(kClayDark, hex(0xA9533A));
+    p.set(kClayLight, hex(0xF2A07E));
+    p.set(kClayPale, hex(0xC9A99B));
+    p.set(kInk, hex(0x1A1210));
   }
   p.rotate(NEON, kNeonLen, 1);  // flowing neon everywhere
   tickLog(t);
+  homeTick(t);
   switch (gScreen) {
     case 0: ttyDraw(c, t); break;
     case 1: byteDraw(c, t); break;
     case 2: satDraw(c, t); break;
     case 3: oracleDraw(c, t); break;
-    default: alarmDraw(c, t); break;
+    case 4: alarmDraw(c, t); break;
+    case 5: homeDraw(c, t); break;
+    default: quotaDraw(c, t); break;
   }
   if (gRinging) ringDraw(c, t);
   if (gTransition) {
