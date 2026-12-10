@@ -63,4 +63,4 @@ include/            secrets template
 
 ## License
 
-MIT. Have fun, solder responsibly, and feed your daemon.
+GPL-3.0-or-later (see [LICENSE](LICENSE)). You can use, change and share it, but derived versions you distribute must stay under the GPL with their source. Have fun, solder responsibly, and feed your daemon.
