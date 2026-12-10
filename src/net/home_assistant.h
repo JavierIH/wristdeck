@@ -33,6 +33,7 @@ struct HaStatus {
   uint32_t quota5hReset = 0;
   uint32_t quotaUpdated = 0;  // unix epoch the PC last pushed it
   uint32_t quotaSeq = 0;      // bumps on every fresh quota
+  uint32_t clockSeq = 0;      // bumps when NTP set the system clock (UTC)
 };
 
 class HomeAssistant {

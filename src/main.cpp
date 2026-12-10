@@ -268,6 +268,14 @@ void fillTelemetry() {
   t.haEntity = gHa.entity();
   // Claude quota: fresh values are written to NVS, so the last known numbers
   // (and how old they are) survive reboots and trips away from any Wi-Fi.
+  // NTP set the system clock during a link: keep it in the RTC too.
+  static uint32_t clockSeq = 0;
+  if (gHaStatus.clockSeq != clockSeq) {
+    clockSeq = gHaStatus.clockSeq;
+    if (gRtc.present()) gRtc.fromSystem();
+    gTimeValid = true;
+    ui::termLog("> NTP SYNC OK");
+  }
   static uint32_t savedQuotaSeq = 0;
   if (gHaStatus.quotaSeq != savedQuotaSeq) {
     savedQuotaSeq = gHaStatus.quotaSeq;
