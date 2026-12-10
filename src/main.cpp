@@ -289,11 +289,13 @@ void fillTelemetry() {
     static uint32_t wr = 0, fr = 0, upd = 0;
     if (!loaded) {
       loaded = true;
-      week = gPrefs.getFloat("q_week", -1);
-      five = gPrefs.getFloat("q_5h", -1);
-      wr = gPrefs.getUInt("q_wr", 0);
-      fr = gPrefs.getUInt("q_5r", 0);
-      upd = gPrefs.getUInt("q_upd", 0);
+      if (gPrefs.isKey("q_week")) {  // (isKey avoids NOT_FOUND log noise on first boot)
+        week = gPrefs.getFloat("q_week", -1);
+        five = gPrefs.getFloat("q_5h", -1);
+        wr = gPrefs.getUInt("q_wr", 0);
+        fr = gPrefs.getUInt("q_5r", 0);
+        upd = gPrefs.getUInt("q_upd", 0);
+      }
     }
     t.quotaWeek = week;
     t.quota5h = five;
