@@ -41,12 +41,21 @@ void setupPower() {
   if (hal::board().rev == hal::BoardRev::V2) {
     gPmu.setVbusLimit(hal::Axp202::VbusLimit::None);
     gPmu.setRail(R::LDO4, false);  // GPS off until an app asks for it
-    gPmu.setRail(R::LDO3, true);   // display + touch
+    // LDO3 feeds display + touch. After a full power-off the AXP forgets the
+    // voltage, so set it explicitly and power-cycle the panel like the
+    // reference library does.
+    gPmu.setRail(R::LDO3, false);
+    gPmu.setLdo3SwitchMode(false);
+    gPmu.setLdo3Millivolts(3300);
+    delay(10);
+    gPmu.setRail(R::LDO3, true);
+    delay(20);
   }
   gPmu.setRail(R::DCDC2, false);  // unused on every revision
   gPmu.disableAllIrqs();
   gPmu.clearIrq();
-  gPmu.enableIrq(hal::Axp202::Irq::PekShort | hal::Axp202::Irq::VbusInserted | hal::Axp202::Irq::VbusRemoved);
+  gPmu.enableIrq(hal::Axp202::Irq::PekShort | hal::Axp202::Irq::PekLong | hal::Axp202::Irq::VbusInserted |
+                 hal::Axp202::Irq::VbusRemoved);
   pinMode(hal::pins::kPmuInt, INPUT);  // input-only pad, pulled up on the board
   attachInterrupt(hal::pins::kPmuInt, onPmuIrq, FALLING);
 }
@@ -91,6 +100,53 @@ void bootScreen(const char* sensorMap, const char* touchMap) {
   for (int i = 0; i < 32; ++i) gCanvas.fillRect(4 + (i % 16) * 7, 108 + (i / 16) * 5, 7, 5, i);
   present();
   delay(900);
+}
+
+// ---- Colour check: labelled blocks make a red/blue swap obvious --------------
+void colorCheck() {
+  struct Swatch {
+    const char* name;
+    uint8_t fill, ink;
+  };
+  static const Swatch kSwatches[] = {
+      {"RED", col::RED, col::WHITE},     {"GREEN", col::GREEN, col::BLACK},    {"BLUE", col::BLUE, col::WHITE},
+      {"YELLOW", col::YELLOW, col::BLACK}, {"CYAN", col::CYAN, col::BLACK}, {"MAGENTA", col::MAGENTA, col::BLACK},
+  };
+  gCanvas.clear(col::BLACK);
+  drawTextAligned(gCanvas, kFontTiny, 60, 2, "COLOR CHECK", col::SILVER, Align::Center);
+  for (int i = 0; i < 6; ++i) {
+    const int x = 2 + (i % 3) * 39, y = 10 + (i / 3) * 44;
+    gCanvas.fillRect(x, y, 38, 42, kSwatches[i].fill);
+    drawTextAligned(gCanvas, kFontTiny, x + 19, y + 18, kSwatches[i].name, kSwatches[i].ink, Align::Center);
+  }
+  gCanvas.fillRect(2, 100, 116, 18, col::WHITE);
+  drawTextAligned(gCanvas, kFontTiny, 60, 107, "WHITE", col::BLACK, Align::Center);
+  present();
+  delay(2500);
+}
+
+// ---- Clean power-off: explains how to come back before cutting the rails ----
+[[noreturn]] void powerOff() {
+  LOGI("PWR", "power off requested (button long press)");
+  if (gDisplay.asleep()) gDisplay.wake();
+  gDisplay.backlight().set(150);
+  gCanvas.clear(col::BLACK);
+  drawTextChroma(gCanvas, kFontSmall, 60 - textWidth(kFontSmall, "POWER OFF", 2) / 2, 34, "POWER OFF", col::WHITE, 2);
+  drawTextAligned(gCanvas, kFontTiny, 60, 64, "TO BOOT AGAIN:", col::STEEL, Align::Center);
+  drawTextAligned(gCanvas, kFontTiny, 60, 72, "HOLD THE BUTTON 1 SEC", col::CYAN, Align::Center);
+  drawTextAligned(gCanvas, kFontTiny, 60, 80, "OR PLUG IN USB", col::CYAN, Align::Center);
+  present();
+  delay(2000);
+  for (int m = 255; m >= 0; m -= 17) {  // palette fade to black
+    gPalette.setMaster(static_cast<uint8_t>(m));
+    present();
+  }
+  gDisplay.backlight().set(0);
+  gDisplay.sleep();
+  Serial.flush();
+  gPmu.clearIrq();
+  gPmu.powerOff();
+  for (;;) delay(1000);
 }
 
 // ---- Status face -------------------------------------------------------------
@@ -150,7 +206,8 @@ void setup() {
   if (!gPmu.begin(Wire)) LOGE("PMU", "AXP202 not found");
   hal::detectBoard(gPmu);
   setupPower();
-  LOGI("BOARD", "%s, rails 0x%02X", hal::board().name, gPmu.railMask());
+  LOGI("BOARD", "%s, rails 0x%02X, LDO24 0x%02X, LDO3 0x%02X", hal::board().name, gPmu.railMask(),
+       gPmu.dev().read8(0x28), gPmu.dev().read8(0x29));
 
   char sensorMap[48], touchMap[48];
   hal::i2cScan(Wire, sensorMap, sizeof(sensorMap));
@@ -160,13 +217,18 @@ void setup() {
   gDisplay.backlight().set(150);
   bootScreen(sensorMap, touchMap);
   LOGI("TFT", "frame push %lu us", static_cast<unsigned long>(gDisplay.lastPresentMicros()));
+  colorCheck();
 }
 
 void loop() {
-  if (gPmuIrq) {
+  // The AXP holds its IRQ line low while any enabled status bit is set. Also
+  // checking the level (not only the edge) means a missed edge can never wedge
+  // the button.
+  if (gPmuIrq || digitalRead(hal::pins::kPmuInt) == LOW) {
     gPmuIrq = false;
     const uint64_t irq = gPmu.readIrq();
-    gPmu.clearIrq();
+    gPmu.clearIrq(irq ? irq : ~0ull);
+    if (irq & hal::Axp202::Irq::PekLong) powerOff();
     if (irq & hal::Axp202::Irq::PekShort) setScreen(!gScreenOn);
     if (irq & (hal::Axp202::Irq::VbusInserted | hal::Axp202::Irq::VbusRemoved)) {
       LOGI("PWR", "usb %s", (irq & hal::Axp202::Irq::VbusInserted) ? "plugged" : "unplugged");
