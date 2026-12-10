@@ -46,6 +46,23 @@ struct Telemetry {
   bool crt = false;
   uint32_t stepsToday = 0;
   uint32_t stepGoal = 6000;
+  // Home Assistant link (see net/home_assistant.h)
+  bool haConfigured = false;
+  bool haBusy = false;
+  uint8_t haPhase = 0;   // 0 idle, 1 wifi, 2 http, 3 done, 4 error
+  uint8_t haLight = 0;   // 0 unknown, 1 on, 2 off, 3 unavailable
+  int haRssi = 0;
+  uint32_t haSeq = 0;    // bumps when a request finishes
+  uint32_t haLastOkMs = 0;
+  const char* haMsg = "";
+  const char* haLabel = "";
+  const char* haEntity = "";
+  // Claude plan usage, fetched from WD_QUOTA_URL
+  float quotaWeek = -1;        // % of the 7-day limit used, -1 = unknown
+  float quota5h = -1;          // % of the 5-hour limit used, -1 = unknown
+  uint32_t quotaWeekReset = 0; // unix epoch seconds
+  uint32_t quota5hReset = 0;
+  uint32_t nowEpoch = 0;       // 0 while the clock is not synced
 };
 
 struct AlarmConfig {
@@ -61,6 +78,9 @@ struct Services {
   void (*setGps)(bool on) = nullptr;
   void (*setCrt)(bool on) = nullptr;
   void (*saveAlarm)(const AlarmConfig& a) = nullptr;
+  // Home Assistant: fire-and-forget, results arrive through Telemetry.
+  bool (*haToggle)() = nullptr;
+  bool (*haRefresh)() = nullptr;
 };
 
 enum class InputKind : uint8_t { Tap, LongPress, SwipeLeft, SwipeRight, SwipeUp, SwipeDown };

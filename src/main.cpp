@@ -24,6 +24,7 @@
 #include "hal/i2c_dev.h"
 #include "hal/log.h"
 #include "hal/pcf8563.h"
+#include "net/home_assistant.h"
 #include "ui/ui.h"
 
 using namespace gfx;
@@ -36,6 +37,8 @@ hal::Gps gGps;
 hal::Drv2605 gHaptic;
 hal::Ft6336 gTouch;
 hal::Imu gImu;
+net::HomeAssistant gHa;
+net::HaStatus gHaStatus;  // snapshot backing the Telemetry string pointers
 Preferences gPrefs;
 int gStepDay = -1;  // day-of-year the step counter belongs to
 bool gTimeValid = false;          // system clock holds a real date
@@ -216,6 +219,8 @@ void svcGps(bool on) {
   }
 }
 void svcCrt(bool on) { gDisplay.setScanlines(on); }
+bool svcHaToggle() { return gHa.requestToggle(); }
+bool svcHaRefresh() { return gHa.requestRefresh(); }
 void svcSaveAlarm(const ui::AlarmConfig& a) {
   gPrefs.putUChar("al_h", a.hour);
   gPrefs.putUChar("al_m", a.minute);
@@ -262,6 +267,23 @@ void fillTelemetry() {
     gPrefs.putInt("step_day", gStepDay);
   }
   t.stepsToday = gImu.steps();
+
+  gHaStatus = gHa.status();
+  t.haConfigured = gHa.configured();
+  t.haBusy = gHa.busy();
+  t.haPhase = static_cast<uint8_t>(gHaStatus.phase);
+  t.haLight = static_cast<uint8_t>(gHaStatus.light);
+  t.haRssi = gHaStatus.rssi;
+  t.haSeq = gHaStatus.seq;
+  t.haLastOkMs = gHaStatus.lastOkMs;
+  t.haMsg = gHaStatus.msg;
+  t.haLabel = gHa.label();
+  t.haEntity = gHa.entity();
+  t.quotaWeek = gHaStatus.quotaWeek;
+  t.quota5h = gHaStatus.quota5h;
+  t.quotaWeekReset = gHaStatus.quotaWeekReset;
+  t.quota5hReset = gHaStatus.quota5hReset;
+  t.nowEpoch = gTimeValid ? static_cast<uint32_t>(time(nullptr)) : 0;
 }
 
 void renderFrame() {
@@ -343,6 +365,9 @@ void setup() {
   svc.setGps = svcGps;
   svc.setCrt = svcCrt;
   svc.saveAlarm = svcSaveAlarm;
+  svc.haToggle = svcHaToggle;
+  svc.haRefresh = svcHaRefresh;
+  gHa.begin();
   gShell.begin(svc);
   ui::AlarmConfig al;
   al.hour = gPrefs.getUChar("al_h", 7);
