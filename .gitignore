@@ -18,3 +18,6 @@ __pycache__/
 
 # Optional Wi-Fi credentials for local builds
 secrets.ini
+
+# Real credentials (template: include/secrets.example.h)
+include/secrets.h
