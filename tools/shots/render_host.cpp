@@ -95,6 +95,7 @@ int main(int argc, char** argv) {
   gT.nowEpoch = 1797000000;
   gT.quotaWeekReset = gT.nowEpoch + 3 * 86400 + 5 * 3600;
   gT.quota5hReset = gT.nowEpoch + 2 * 3600 + 14 * 60;
+  gT.quotaUpdated = gT.nowEpoch - 7 * 60;
 
   ui::Services svc;  // no hardware: haptics / LED / radios are no-ops
   gShell.begin(svc);

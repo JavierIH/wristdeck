@@ -30,7 +30,6 @@ Swipe **left / right** to move between screens, **tap** to interact and **long-p
 | <img src="docs/img/04_oracle.png" width="240"> | **ORACLE.** A blinking eye inside a rotating sigil. Ask the net a question, tap the eye, and it answers with a cyber-fortune typed out letter by letter, with glitches. |
 | <img src="docs/img/05_alarm.png" width="240"> | **ALARM.** Tap the hour or the minutes to set the alarm, and tap the switch to arm it. It is checked every second even with the screen off. When it rings it wakes the display, strobes the LED and vibrates hard. **Tap to snooze 5 min** and **press the button to stop**. It survives reboots (NVS). |
 | <img src="docs/img/06_home.png" width="240"> | **HOME.LINK.** One big button for the **basement lights** through Home Assistant. **LINK** brings Wi-Fi up and keeps it up, so toggles are instant and the state is polled quietly every 30 s. **UNLINK** (or 5 idle minutes) switches the radio off. Tapping **CANCEL** while linking aborts the attempt. A fallback network is used if the main one fails. |
-| <img src="docs/img/07_quota.png" width="240"> | **CLAUDE.QUOTA.** Shows how much of your weekly Claude plan is left, the 5-hour window, and the countdowns to both resets. |
 
 ## Hardware
 
@@ -55,7 +54,6 @@ src/
   hal/              register-level drivers: AXP202, ST7789, FT6336, DRV2605, BMA423, PCF8563, GPS
   core/gfx/         indexed canvas, NEON-32 palette with ramps and cycling, bitmap fonts
   core/util/        NMEA parser
-  net/              Home Assistant link (own FreeRTOS task, user-controlled Wi-Fi)
   ui/               the shell and its seven screens, hardware-free
 assets/fonts/       ASCII-art fonts, compiled by tools/assetc.py
 tools/              asset compiler, screenshot renderer
