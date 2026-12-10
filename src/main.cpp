@@ -163,6 +163,7 @@ ui::Telemetry gTele;
 bool gGpsManual = false;   // user switched the radio on from the SAT screen
 bool gGpsSynced = false;   // clock already synced during this radio session
 uint32_t gLedFlashUntil = 0;
+uint32_t gLedBootUntil = 0;
 hal::Axp202::ChargeLed gLedMode = hal::Axp202::ChargeLed::Charger;
 
 void setLed(hal::Axp202::ChargeLed m) {
@@ -176,15 +177,19 @@ void setLed(hal::Axp202::ChargeLed m) {
 // short flashes on UI events.
 void updateLed(uint32_t now) {
   using L = hal::Axp202::ChargeLed;
-  if (now < gLedFlashUntil) return setLed(L::On);
-  if (gTele.charging) return setLed(L::Charger);
-  if (gTele.battPct < 15) return setLed(L::Blink4Hz);
-  if (gGps.powered()) return setLed(L::Blink1Hz);
+  // Highest priority first. Our own signals win over the charger while active.
+  if (now < gLedFlashUntil) return setLed(L::On);                     // UI event
+  if (now < gLedBootUntil) return setLed(L::Blink4Hz);                // boot chatter
+  if (gShell.ringing()) return setLed((now / 250) & 1 ? L::On : L::Off);  // alarm strobe
+  if (gTele.battPct < 15 && !gTele.charging) return setLed(L::Blink4Hz);  // low battery
+  if (gHa.busy() && !gTele.haLinked) return setLed(L::Blink4Hz);       // linking Wi-Fi
+  if (gGps.powered() && !gTele.gpsLock) return setLed(L::Blink1Hz);     // GPS scanning
+  if (gTele.charging) return setLed(L::Charger);                       // charging
   setLed(L::Off);
 }
 
 void svcHaptic(const uint8_t* fx, int n) { gHaptic.play(fx, n); }
-void svcLed(ui::LedCue) { gLedFlashUntil = millis() + 70; }
+void svcLed(ui::LedCue) { gLedFlashUntil = millis() + 180; }  // long enough to see
 void svcGps(bool on) {
   if (on) {
     gGpsManual = true;
@@ -274,16 +279,49 @@ void renderFrame() {
   present();
 }
 
+// ---- screen power: bright -> dim -> off ---------------------------------------
+constexpr uint8_t kBlFull = 150;
+constexpr uint8_t kBlDim = 14;
+constexpr uint32_t kDimAfterMs = 15000;
+constexpr uint32_t kOffAfterMs = 30000;
+uint32_t gLastActivityMs = 0;
+int gBlLevel = 0;  // current backlight duty, ramps towards the target
+
+void touchActivity() { gLastActivityMs = millis(); }
+bool screenDimmed() { return gScreenOn && millis() - gLastActivityMs > kDimAfterMs; }
+
+void setScreen(bool on);
+
+void updateBacklight(uint32_t now) {
+  if (!gScreenOn) return;
+  if (gShell.ringing()) gLastActivityMs = now;  // the alarm keeps it awake
+  const uint32_t idle = now - gLastActivityMs;
+  if (idle > kOffAfterMs) {
+    LOGI("PWR", "idle %lus: screen off", static_cast<unsigned long>(idle / 1000));
+    setScreen(false);
+    return;
+  }
+  const int target = idle > kDimAfterMs ? kBlDim : kBlFull;
+  if (gBlLevel == target) return;
+  // fast to brighten, slow and smooth to dim
+  gBlLevel = target > gBlLevel ? (gBlLevel + 25 > target ? target : gBlLevel + 25)
+                               : (gBlLevel - 3 < target ? target : gBlLevel - 3);
+  gDisplay.backlight().set(static_cast<uint8_t>(gBlLevel));
+}
+
 void setScreen(bool on) {
   if (on == gScreenOn) return;
   gScreenOn = on;
   if (on) {
+    gLastActivityMs = millis();
     gDisplay.wake();
     gTouch.activeMode();
     renderFrame();
-    gDisplay.backlight().set(150);
+    gBlLevel = kBlFull;
+    gDisplay.backlight().set(kBlFull);
     gHaptic.play(ui::hal_fx::kSoft);
   } else {
+    gBlLevel = 0;
     gTouch.monitorMode();
     gDisplay.backlight().set(0);
     gDisplay.sleep();
@@ -333,6 +371,7 @@ void setup() {
   static const uint8_t kBootBuzz[] = {ui::hal_fx::kRamp, ui::hal_fx::kDouble};
   gHaptic.play(kBootBuzz, 2);
   gPmu.setChargeLed(hal::Axp202::ChargeLed::Blink4Hz);  // boot: LED chatter
+  LOGI("LED", "CHGLED reg 0x32 = 0x%02X", gPmu.dev().read8(0x32));
 
   if (!gDisplay.begin(hal::board())) LOGE("TFT", "display init failed");
   gDisplay.setScanlines(true);
@@ -357,6 +396,9 @@ void setup() {
   al.enabled = gPrefs.getBool("al_on", false);
   gShell.setAlarm(al);
   gLedMode = hal::Axp202::ChargeLed::Blink4Hz;
+  gLedBootUntil = millis() + 1500;
+  gLastActivityMs = millis();
+  gBlLevel = kBlFull;
   gHaptic.play(ui::hal_fx::kTransition);
 }
 
@@ -372,6 +414,8 @@ void loop() {
     if (irq & hal::Axp202::Irq::PekShort) {
       if (gShell.ringing()) {
         gShell.stopAlarm(false);
+      } else if (screenDimmed()) {
+        touchActivity();  // a press on a dimmed screen just wakes it up
       } else {
         setScreen(!gScreenOn);
       }
@@ -426,7 +470,13 @@ void loop() {
         default: break;
       }
       LOGI("TOUCH", "gesture %d at %d,%d (d %d,%d)", static_cast<int>(ev.gesture), ev.x, ev.y, ev.dx, ev.dy);
-      gShell.input({k, ev.x, ev.y}, gTele);
+      const bool wasDim = screenDimmed();
+      touchActivity();
+      if (wasDim) {
+        gHaptic.play(ui::hal_fx::kSoft);  // first touch only wakes the screen
+      } else {
+        gShell.input({k, ev.x, ev.y}, gTele);
+      }
     }
   }
   // ---- alarm: checked every second even with the screen off -------------------
@@ -440,6 +490,7 @@ void loop() {
     }
   }
   updateLed(millis());
+  updateBacklight(millis());
 
   static uint32_t last = 0;
   if (gScreenOn && millis() - last >= gShell.frameMs()) {
