@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_sntp.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,18 +161,30 @@ float numberAfter(const String& body, const char* key) {
 // GET the Claude quota from the quota endpoint. The
 // certificate is verified against the pinned ISRG roots, so the read token is
 // only ever sent to the real endpoint.
+constexpr unsigned long kTlsHandshakeS = 40;
+
 int fetchQuota(String* body) {
   WiFiClientSecure tls;  // declared before HTTPClient: must outlive it
   HTTPClient http;
   tls.setCACert(kIsrgRoots);
-  tls.setHandshakeTimeout(kHttpTimeoutMs / 1000);
+  // Verifying the ECDSA chain is slow in software on the ESP32: give the
+  // handshake room (it runs at idle priority, so the UI is not affected).
+  tls.setHandshakeTimeout(kTlsHandshakeS);
   http.setTimeout(kHttpTimeoutMs);
   http.setConnectTimeout(kHttpTimeoutMs);
   http.setReuse(false);
   if (!http.begin(tls, WD_QUOTA_URL)) return -101;
   http.addHeader("Authorization", "Bearer " WD_QUOTA_TOKEN);
+  const uint32_t t0 = millis();
   const int code = http.GET();
   if (code == 200) *body = http.getString();
+  if (code < 0) {
+    char err[64] = "";
+    const int e = tls.lastError(err, sizeof(err));
+    LOGW("HA", "quota endpoint tls error %d (%s) after %lu ms", e, err, static_cast<unsigned long>(millis() - t0));
+  } else {
+    LOGI("HA", "quota endpoint answered in %lu ms", static_cast<unsigned long>(millis() - t0));
+  }
   http.end();
   return code;
 }
@@ -324,6 +337,29 @@ void finish(HaPhase p, const char* msg) {
   });
 }
 
+// Sets the system clock (UTC) from NTP when it holds no real date, so TLS
+// date checks and the quota countdowns work even after the RTC lost power.
+// Leaves TZ alone (configTime() would reset it). Main copies it to the RTC.
+void syncClock() {
+  constexpr time_t kSane = 1735689600;  // 2025-01-01
+  if (time(nullptr) > kSane) return;
+  if (!esp_sntp_enabled()) {
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.cloudflare.com");
+    esp_sntp_init();
+  }
+  const uint32_t t0 = millis();
+  while (time(nullptr) <= kSane && millis() - t0 < 5000) delay(100);
+  esp_sntp_stop();
+  if (time(nullptr) > kSane) {
+    LOGI("HA", "clock set by NTP in %lu ms", static_cast<unsigned long>(millis() - t0));
+    mutate([](HaStatus& s) { ++s.clockSeq; });
+  } else {
+    LOGW("HA", "NTP: no answer");
+  }
+}
+
 void linkUp() {
   if (gLinked) return;
   if (tlsRefused()) {
@@ -336,6 +372,7 @@ void linkUp() {
     return finish(HaPhase::Error, "NO WIFI");
   }
   setLinked(true);
+  syncClock();
   gLastPollMs = millis();
   doRequest(Cmd::Refresh);
 }
@@ -421,8 +458,12 @@ bool HomeAssistant::begin() {
     return false;
   }
   gQueue = xQueueCreate(4, sizeof(Cmd));
-  // TLS handshakes need a deep stack.
-  if (!gQueue || xTaskCreatePinnedToCore(worker, "ha", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+  // TLS handshakes need a deep stack. Idle priority: verifying the quota endpoint's
+  // ECDSA certificate chain is seconds of software bignum maths, and at any
+  // higher priority it starves IDLE0 and the task watchdog reboots the watch.
+  // The Wi-Fi/lwIP tasks keep their own, higher priorities.
+  if (!gQueue ||
+      xTaskCreatePinnedToCore(worker, "ha", 12288, nullptr, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
     LOGE("HA", "worker task create failed");
     gQueue = nullptr;
     setPhase(HaPhase::Error, "NO MEMORY");
