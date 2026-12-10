@@ -26,7 +26,7 @@ struct HaStatus {
   uint32_t seq = 0;           // bumps every time a request finishes
   uint32_t lastOkMs = 0;      // millis() of the last successful exchange
   char msg[24] = "";          // short human readable result
-  // Claude plan usage from the quota endpoint
+  // Claude plan usage from WD_QUOTA_URL
   float quotaWeek = -1;       // % of the 7-day limit used, -1 = unknown
   float quota5h = -1;
   uint32_t quotaWeekReset = 0;  // unix epoch seconds

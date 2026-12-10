@@ -55,6 +55,7 @@ src/
   hal/              register-level drivers: AXP202, ST7789, FT6336, DRV2605, BMA423, PCF8563, GPS
   core/gfx/         indexed canvas, NEON-32 palette with ramps and cycling, bitmap fonts
   core/util/        NMEA parser
+  net/              Wi-Fi link and HTTP client (own FreeRTOS task), pinned CA roots
   ui/               the shell and its seven screens, hardware-free
 assets/fonts/       ASCII-art fonts, compiled by tools/assetc.py
 tools/              asset compiler, screenshot renderer

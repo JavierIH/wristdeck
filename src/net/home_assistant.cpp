@@ -158,9 +158,8 @@ float numberAfter(const String& body, const char* key) {
 }
 
 #if WD_QUOTA_CONFIGURED
-// GET the Claude quota from the quota endpoint. The
-// certificate is verified against the pinned ISRG roots, so the read token is
-// only ever sent to the real endpoint.
+// GET the Claude quota from WD_QUOTA_URL. The certificate is verified against
+// the pinned ISRG roots, so the token is only ever sent to the real endpoint.
 constexpr unsigned long kTlsHandshakeS = 40;
 
 int fetchQuota(String* body) {
@@ -181,9 +180,9 @@ int fetchQuota(String* body) {
   if (code < 0) {
     char err[64] = "";
     const int e = tls.lastError(err, sizeof(err));
-    LOGW("HA", "quota endpoint tls error %d (%s) after %lu ms", e, err, static_cast<unsigned long>(millis() - t0));
+    LOGW("HA", "quota tls error %d (%s) after %lu ms", e, err, static_cast<unsigned long>(millis() - t0));
   } else {
-    LOGI("HA", "quota endpoint answered in %lu ms", static_cast<unsigned long>(millis() - t0));
+    LOGI("HA", "quota answered in %lu ms", static_cast<unsigned long>(millis() - t0));
   }
   http.end();
   return code;
@@ -257,8 +256,8 @@ bool doRequest(Cmd cmd, bool background = false) {
       code = gc;  // for a toggle, the toggle itself already succeeded
     }
   }
-  // The Claude quota rides along on every refresh. It comes from the quota endpoint,
-  // not from HA, so it also works away from home (e.g. on a phone hotspot).
+  // The Claude quota rides along on every refresh. It comes from its own
+  // endpoint, not from HA, so it also works away from home (e.g. on a phone hotspot).
   float qWeek = NAN, q5h = NAN, qWeekReset = NAN, q5hReset = NAN, qUpdated = NAN;
 #if WD_QUOTA_CONFIGURED
   if (cmd != Cmd::Toggle) {
@@ -271,7 +270,7 @@ bool doRequest(Cmd cmd, bool background = false) {
       q5hReset = numberAfter(qbody, "five_hour_resets_at");
       qUpdated = numberAfter(qbody, "updated_at");
     }
-    LOGI("HA", "quota endpoint -> http %d", qc);
+    LOGI("HA", "quota -> http %d", qc);
   }
 #endif
   const bool ok = code >= 200 && code < 300;

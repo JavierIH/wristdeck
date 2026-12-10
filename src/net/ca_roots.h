@@ -2,7 +2,7 @@
 //  ca_roots.h - trust anchors for TLS from the watch
 // -----------------------------------------------------------------------------
 //  ISRG Root X1 (RSA, valid to 2035) and X2 (ECDSA, valid to 2040): the Let's
-//  Encrypt roots that sign certificates of the HTTPS quota endpoint.
+//  Encrypt roots, used for the HTTPS quota endpoint.
 //  Pinning roots instead of leaf certificates survives the 90-day renewals.
 // =============================================================================
 #pragma once

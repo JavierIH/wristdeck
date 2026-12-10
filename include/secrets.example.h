@@ -22,7 +22,7 @@
 #define WD_HA_ENTITY "light.basement"
 #define WD_HA_LABEL "BASEMENT"
 
-// Claude quota endpoint and its READ token (QUOTA screen).
+// Claude quota endpoint (Let's Encrypt certificate) and its token (QUOTA screen).
 // #define WD_QUOTA_URL "https://example.com/v1/quota"
 // #define WD_QUOTA_TOKEN "..."
 
