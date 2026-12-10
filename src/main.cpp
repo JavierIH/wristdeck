@@ -8,6 +8,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <stdarg.h>
+#include <time.h>
 
 #include "core/gfx/canvas.h"
 #include "core/gfx/fonts.h"
@@ -15,14 +16,24 @@
 #include "hal/axp202.h"
 #include "hal/board.h"
 #include "hal/display.h"
+#include "hal/gps.h"
 #include "hal/i2c_dev.h"
 #include "hal/log.h"
+#include "hal/pcf8563.h"
 
 using namespace gfx;
 
 namespace {
 hal::Axp202 gPmu;
 hal::Display gDisplay;
+hal::Pcf8563 gRtc;
+hal::Gps gGps;
+bool gTimeValid = false;          // system clock holds a real date
+uint32_t gLastGpsAttemptMs = 0;   // when the GPS was last switched on for a sync
+constexpr uint32_t kGpsSyncTimeoutMs = 15UL * 60 * 1000;  // give up after 15 min without a fix
+constexpr uint32_t kGpsResyncMs = 6UL * 3600 * 1000;      // re-check the clock every 6 h
+// Europe/Madrid. TODO: make it a setting.
+constexpr const char* kTimezone = "CET-1CEST,M3.5.0,M10.5.0/3";
 Canvas gCanvas;
 Palette gPalette;
 bool gScreenOn = true;
@@ -87,7 +98,8 @@ void bootScreen(const char* sensorMap, const char* touchMap) {
   post("BUS B", touchMap, true);
   snprintf(line, sizeof(line), "%.2fV %d%%", gPmu.batteryMillivolts() / 1000.0f, gPmu.fuelGaugePercent());
   post("BATT", line, true);
-  post("RADIO", "WIFI/BT OFF", true);
+  post("RTC", gTimeValid ? "PCF8563 SYNCED" : "PCF8563 NO TIME", gTimeValid);
+  post("GNSS", gGps.powered() ? "L76K SCANNING" : "NOT FITTED", true);
 
   gCanvas.hline(4, 115, y + 1, col::PURPLE);
   drawText(gCanvas, kFontSmall, 5, y + 5, "JACKING IN", col::MAGENTA);
@@ -184,7 +196,15 @@ void tickTelemetry(uint32_t s, float mv, float ma, bool charging) {
   switch (s % 4) {
     case 0: logPush("> PMU %.2fV %s%.0fMA", mv / 1000.0f, charging ? "+" : "-", ma); break;
     case 1: logPush("> HEAP %uK CPU %uMHZ", unsigned(ESP.getFreeHeap() / 1024), unsigned(getCpuFrequencyMhz())); break;
-    case 2: logPush("> DIE %.1fC RAIL 0x%02X", gPmu.dieTemperatureC(), gPmu.railMask() & 0xFF); break;
+    case 2:
+      if (gGps.powered()) {
+        const auto& f = gGps.fix();
+        logPush("> GPS %s SAT %d/%d NMEA %lu", f.timeValid ? "LOCK" : "SCAN", f.satsUsed, f.satsInView,
+                static_cast<unsigned long>(f.sentences));
+      } else {
+        logPush("> DIE %.1fC RAIL 0x%02X", gPmu.dieTemperatureC(), gPmu.railMask() & 0xFF);
+      }
+      break;
     default: logPush("> %s", kNoise[rnd() % 12]); break;
   }
 }
@@ -223,12 +243,27 @@ void drawFace() {
   gCanvas.vline(10, 8, 119, LO);
 
   // big clock with ghost segments
-  snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)((s / 60) % 100), (unsigned long)(s % 60));
+  struct tm lt = {};
+  if (gTimeValid) {
+    const time_t now = time(nullptr);
+    localtime_r(&now, &lt);
+    snprintf(b, sizeof(b), "%02d:%02d", lt.tm_hour, lt.tm_min);
+  } else {
+    snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)((s / 60) % 100), (unsigned long)(s % 60));
+  }
   drawText(gCanvas, kFontSeg, 14, 10, "88:88", col::MOSS);
   drawText(gCanvas, kFontSeg, 14, 10, b, HI);
-  drawText(gCanvas, kFontTiny, 14, 35, "UPTIME", MID);
-  snprintf(b, sizeof(b), ".%03lu", (unsigned long)(ms % 1000));
-  drawText(gCanvas, kFontTiny, 44, 35, b, ACC);
+  if (gTimeValid) {
+    static const char* const kDays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+    static const char* const kMonths[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                                          "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+    snprintf(b, sizeof(b), "%s %02d %s", kDays[lt.tm_wday], lt.tm_mday, kMonths[lt.tm_mon]);
+    drawText(gCanvas, kFontTiny, 14, 35, b, MID);
+    snprintf(b, sizeof(b), ":%02d", lt.tm_sec);
+    drawText(gCanvas, kFontTiny, 60, 35, b, ACC);
+  } else {
+    drawText(gCanvas, kFontTiny, 14, 35, gGps.powered() ? "NO SYNC: GPS SCAN" : "NO SYNC: UPTIME", col::RED);
+  }
 
   // right status column
   const int rx = 86;
@@ -238,7 +273,8 @@ void drawFace() {
   snprintf(b, sizeof(b), "%.0fMA", ma);
   drawText(gCanvas, kFontTiny, rx + 2, 17, b, st.charging ? ACC : HI);
   drawText(gCanvas, kFontTiny, rx + 2, 23, st.vbusPresent ? "USB:ON" : "USB:--", MID);
-  drawText(gCanvas, kFontTiny, rx + 2, 29, "RF:OFF", MID);
+  drawText(gCanvas, kFontTiny, rx + 2, 29, gGps.powered() ? ((ms / 500) & 1 ? "GPS:\x85" : "GPS: ") : "GPS:--",
+           gGps.powered() ? ACC : MID);
   // battery bar, 10 cells
   for (int i = 0; i < 10; ++i)
     gCanvas.fillRect(rx + 2 + i * 3, 36, 2, 5, i * 10 < pct ? (pct > 20 ? HI : col::RED) : LO);
@@ -308,6 +344,20 @@ void setup() {
   LOGI("BOARD", "%s, rails 0x%02X, LDO24 0x%02X, LDO3 0x%02X, PEK 0x%02X", hal::board().name, gPmu.railMask(),
        gPmu.dev().read8(0x28), gPmu.dev().read8(0x29), gPmu.dev().read8(0x36));
 
+  setenv("TZ", kTimezone, 1);
+  tzset();
+  if (gRtc.begin(Wire)) {
+    gTimeValid = gRtc.toSystem();
+    const time_t now = time(nullptr);
+    LOGI("RTC", "PCF8563 %s: %s", gTimeValid ? "valid" : "LOST POWER", ctime(&now));
+  } else {
+    LOGE("RTC", "PCF8563 not found");
+  }
+  if (gGps.available()) {
+    gGps.powerOn(gPmu);
+    gLastGpsAttemptMs = millis();
+  }
+
   char sensorMap[48], touchMap[48];
   hal::i2cScan(Wire, sensorMap, sizeof(sensorMap));
   hal::i2cScan(Wire1, touchMap, sizeof(touchMap));
@@ -334,6 +384,34 @@ void loop() {
       LOGI("PWR", "usb %s", (irq & hal::Axp202::Irq::VbusInserted) ? "plugged" : "unplugged");
     }
   }
+  // ---- GPS time sync --------------------------------------------------------
+  if (gGps.powered()) {
+    gGps.poll();
+    const auto& f = gGps.fix();
+    if (f.timeValid) {
+      struct tm t = {};
+      t.tm_year = f.year - 1900;
+      t.tm_mon = f.month - 1;
+      t.tm_mday = f.day;
+      t.tm_hour = f.hour;
+      t.tm_min = f.minute;
+      t.tm_sec = f.second;
+      // libc mktime() would apply TZ: use the UTC-only path via the RTC instead.
+      gRtc.write(t);
+      gTimeValid = gRtc.toSystem();
+      LOGI("GPS", "time sync %04d-%02d-%02d %02d:%02d:%02d UTC, %d sats, %.5f %.5f", f.year, f.month, f.day,
+           f.hour, f.minute, f.second, f.satsUsed, f.lat, f.lon);
+      logPush("> GPS SYNC OK %02d:%02d UTC", f.hour, f.minute);
+      gGps.powerOff(gPmu);
+    } else if (millis() - gGps.onSinceMs() > kGpsSyncTimeoutMs) {
+      logPush("> GPS: NO FIX, RADIO OFF");
+      gGps.powerOff(gPmu);
+    }
+  } else if (gGps.available() && millis() - gLastGpsAttemptMs > kGpsResyncMs) {
+    gLastGpsAttemptMs = millis();
+    gGps.powerOn(gPmu);
+  }
+
   static uint32_t last = 0;
   if (gScreenOn && millis() - last >= 200) {
     last = millis();
